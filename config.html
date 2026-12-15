@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<title>Chess Pro Assistant - Configuração</title>
+<style>
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { font-family:'Segoe UI',system-ui,sans-serif; background:#18181b; color:#e4e4e7; min-height:100vh; padding:24px; }
+  .container { max-width:560px; margin:0 auto; }
+  h1 { font-size:1.7rem; margin-bottom:6px; }
+  .sub { color:#a1a1aa; margin-bottom:22px; line-height:1.5; }
+  .grupo { margin-bottom:14px; }
+  label { display:block; margin-bottom:5px; font-size:.9rem; }
+  input, select { width:100%; padding:11px; background:#222226; border:1px solid #3f3f46; border-radius:8px; color:#fafafa; font-size:.95rem; }
+  input:focus, select:focus { outline:2px solid #81b64c; border-color:#81b64c; }
+  .dica { font-size:.8rem; color:#71717a; margin-top:4px; }
+  details { margin-top:16px; background:#202024; border:1px solid #2e2e33; border-radius:8px; padding:12px 14px; }
+  summary { cursor:pointer; font-size:.9rem; color:#a1a1aa; }
+  details .grupo { margin-top:12px; }
+  button { width:100%; padding:13px; background:#81b64c; color:#18181b; border:none; border-radius:8px; font-size:1rem; font-weight:700; cursor:pointer; margin-top:20px; }
+  button:hover { background:#93c85c; }
+  button:disabled { opacity:.55; cursor:default; }
+  .status { margin-top:14px; padding:12px; border-radius:8px; display:none; line-height:1.5; font-size:.95rem; }
+  .status.ok { display:block; background:#1e3a21; color:#a7d97b; border:1px solid #3f6212; }
+  .status.erro { display:block; background:#3a1e1e; color:#fca5a5; border:1px solid #7f1d1d; }
+  .status b { color:#fff; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>Chess Pro Assistant</h1>
+  <p class="sub">Cole sua chave da IA (opcional), clique em <b>Salvar</b> e pronto. O Stockfish é detectado automaticamente — você não precisa digitar nenhum caminho.</p>
+  <form id="form">
+    <div class="grupo">
+      <label for="preset">Provedor da IA</label>
+      <select id="preset">
+        <option value="openrouter">OpenRouter (grátis disponível)</option>
+        <option value="deepseek">DeepSeek</option>
+        <option value="groq">Groq</option>
+        <option value="openai">OpenAI</option>
+        <option value="sem_ia">Sem IA (modo local, não precisa de chave)</option>
+      </select>
+    </div>
+    <div class="grupo">
+      <label for="apiKey">Chave da IA (opcional)</label>
+      <input type="password" id="apiKey" placeholder="Cole sua chave aqui - ou deixe vazio" autocomplete="off">
+      <div class="dica">Sem chave o assistente funciona igual, formatando o lance localmente. Pegue uma chave grátis em <a href="https://openrouter.ai/keys" target="_blank" style="color:#81b64c">openrouter.ai/keys</a>.</div>
+    </div>
+    <details id="avancado">
+      <summary>Opções avançadas (não precisa mexer)</summary>
+      <div class="grupo">
+        <label for="aiBaseUrl">URL da API</label>
+        <input type="text" id="aiBaseUrl" value="https://openrouter.ai/api/v1">
+      </div>
+      <div class="grupo">
+        <label for="model">Modelo</label>
+        <input type="text" id="model" value="openrouter/free">
+      </div>
+      <div class="grupo">
+        <label for="stockfishPath">Caminho do Stockfish</label>
+        <input type="text" id="stockfishPath" placeholder="Deixe vazio: detectado sozinho">
+      </div>
+      <div class="grupo">
+        <label for="stockfishTime">Tempo por lance (segundos)</label>
+        <input type="number" id="stockfishTime" value="1.5" step="0.1" min="0.1">
+      </div>
+      <div class="grupo">
+        <label for="skillLevel">Nível de força (0-20)</label>
+        <input type="number" id="skillLevel" value="20" min="0" max="20">
+      </div>
+    </details>
+    <button type="submit" id="btnSalvar">Salvar e pronto</button>
+    <div id="status" class="status"></div>
+  </form>
+</div>
+<script>
+  var PRESETS = {
+    openrouter: { url: 'https://openrouter.ai/api/v1', model: 'openrouter/free' },
+    deepseek:   { url: 'https://api.deepseek.com/v1',   model: 'deepseek-chat' },
+    groq:       { url: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },
+    openai:     { url: 'https://api.openai.com/v1',      model: 'gpt-4o-mini' },
+    sem_ia:     { url: 'https://openrouter.ai/api/v1',   model: 'openrouter/free' }
+  };
+  var form = document.getElementById('form');
+  var presetEl = document.getElementById('preset');
+  var apiKeyEl = document.getElementById('apiKey');
+  var urlEl = document.getElementById('aiBaseUrl');
+  var modelEl = document.getElementById('model');
+  var sfPathEl = document.getElementById('stockfishPath');
+  var sfTimeEl = document.getElementById('stockfishTime');
+  var skillEl = document.getElementById('skillLevel');
+  var statusEl = document.getElementById('status');
+  var btnEl = document.getElementById('btnSalvar');
+  presetEl.addEventListener('change', function(){
+    var p = PRESETS[presetEl.value];
+    if (p) { urlEl.value = p.url; modelEl.value = p.model; }
+  });
+  function mostrar(classe, html) { statusEl.className = 'status ' + classe; statusEl.innerHTML = html; }
+  try {
+    var salvo = JSON.parse(localStorage.getItem('chessProConfig') || '{}');
+    if (salvo.ai_api_key) apiKeyEl.value = salvo.ai_api_key;
+    if (salvo.ai_base_url) urlEl.value = salvo.ai_base_url;
+    if (salvo.ai_model) modelEl.value = salvo.ai_model;
+    if (salvo.stockfish_path) sfPathEl.value = salvo.stockfish_path;
+    if (typeof salvo.stockfish_time_limit === 'number') sfTimeEl.value = salvo.stockfish_time_limit;
+    if (typeof salvo.stockfish_skill_level === 'number') skillEl.value = salvo.stockfish_skill_level;
+  } catch (e) {}
+  fetch('/config').then(function(r){ return r.json(); }).then(function(cfg){
+    if (cfg.ai_base_url) urlEl.value = cfg.ai_base_url;
+    if (cfg.ai_model) modelEl.value = cfg.ai_model;
+    if (typeof cfg.stockfish_time_limit === 'number') sfTimeEl.value = cfg.stockfish_time_limit;
+    if (typeof cfg.stockfish_skill_level === 'number') skillEl.value = cfg.stockfish_skill_level;
+    if (cfg.stockfish_path) sfPathEl.placeholder = 'Auto: ' + cfg.stockfish_path;
+  }).catch(function(){});
+  form.addEventListener('submit', function(ev){
+    ev.preventDefault();
+    var dados = {
+      ai_api_key: apiKeyEl.value.trim(),
+      ai_base_url: urlEl.value.trim(),
+      ai_model: modelEl.value.trim(),
+      stockfish_path: sfPathEl.value.trim(),
+      stockfish_time_limit: parseFloat(sfTimeEl.value) || 1.5,
+      stockfish_skill_level: parseInt(skillEl.value, 10) || 20
+    };
+    btnEl.disabled = true; btnEl.textContent = 'Salvando...';
+    fetch('/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(dados) })
+      .then(function(r){ return r.json(); }).then(function(res){
+        try { localStorage.setItem('chessProConfig', JSON.stringify(dados)); } catch(e) {}
+        if (res.status === 'ok') {
+          mostrar('ok', '<b>Pronto, configuração salva!</b><br>' +
+            (res.engine_ready ? 'Stockfish encontrado e ligado automaticamente.' : 'Aviso: Stockfish não encontrado — rode o <b>iniciar.bat</b> pela primeira vez para baixá-lo.') +
+            '<br>Agora abra o Chess.com ou o Lichess e jogue: a seta verde aparece na sua vez.');
+        } else { mostrar('erro', '<b>Falha ao salvar.</b> Tente de novo ou confirme que o servidor está ligado.'); }
+      }).catch(function(){
+        mostrar('erro', '<b>Servidor não respondeu.</b> Rode o <b>iniciar.bat</b> e abra esta página pela janela que ele abre.');
+      }).then(function(){ btnEl.disabled = false; btnEl.textContent = 'Salvar e pronto'; });
+  });
+</script>
+</body>
+</html>

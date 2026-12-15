@@ -1,0 +1,14 @@
+# segredos/backend
+.env
+.env.local
+# motor (baixado pelo iniciar.bat, n∆o commitar)
+stockfish/
+# python
+__pycache__/
+*.py[cod]
+*.log
+.venv/
+venv/
+# vscode
+.vscode/
+

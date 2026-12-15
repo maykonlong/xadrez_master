@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "Chess Pro Assistant",
+  "version": "1.0.0",
+  "description": "Real-time chess analysis with Stockfish and AI explanations for Chess.com and Lichess.org",
+  "permissions": ["storage"],
+  "host_permissions": [
+    "http://127.0.0.1:8000/*",
+    "http://localhost:8000/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["*://www.chess.com/*", "*://lichess.org/*"],
+      "css": ["styles.css"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["styles.css"],
+      "matches": ["*://www.chess.com/*", "*://lichess.org/*"]
+    }
+  ]
+}
