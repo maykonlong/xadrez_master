@@ -30,11 +30,16 @@
   .status b { color:#fff; }
   .saved-banner { display:none; margin-bottom:16px; padding:11px 13px; border-radius:8px; background:#1e3a21; color:#a7d97b; border:1px solid #3f6212; font-size:.9rem; line-height:1.45; }
   .saved-banner.visible { display:block; }
+  .check-group { margin-top:16px; background:#202024; border:1px solid #2e2e33; border-radius:8px; padding:12px 14px; display:flex; flex-direction:column; gap:9px; }
+  .check-group-title { font-size:.9rem; color:#fafafa; font-weight:600; margin-bottom:2px; }
+  .check-row { display:flex; align-items:flex-start; gap:9px; cursor:pointer; font-size:.88rem; color:#e4e4e7; margin-bottom:0; line-height:1.4; }
+  .check-row input { width:16px; height:16px; margin-top:2px; accent-color:#81b64c; flex-shrink:0; }
+  .check-sub { display:block; font-size:.77rem; color:#71717a; }
 </style>
 </head>
 <body>
 <div class="container">
-  <h1>Chess Pro Assistant v2.1</h1>
+  <h1>Chess Pro Assistant v2.2</h1>
   <p class="sub">Stockfish 17.1 NNUE multi-core, Tablebase Syzygy 7 peças (finais matematicamente perfeitos), livro de aberturas ECO, MultiPV, WDL e explicações de treinador.</p>
   <div id="savedBanner" class="saved-banner"></div>
   <form id="form">
@@ -62,6 +67,34 @@
       <label for="apiKey">Chave da IA (opcional)</label>
       <input type="password" id="apiKey" placeholder="Cole sua chave aqui - ou deixe vazio para explicação local" autocomplete="off">
       <div class="dica" id="aiKeyHint">Sem chave o assistente funciona igual, gerando explicações táticas localmente. Chave grátis em <a href="https://openrouter.ai/keys" target="_blank" style="color:#81b64c">openrouter.ai/keys</a>.</div>
+    </div>
+
+    <div class="check-group">
+      <div class="check-group-title">Comportamento inteligente da extensão</div>
+      <label class="check-row">
+        <input type="checkbox" id="autoAnalyze" checked>
+        <span>Análise automática habilitada<span class="check-sub">Se desmarcar, analisa só ao clicar no botão manual (Analisar / Alt+X).</span></span>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" id="onlyMyTurn" checked>
+        <span>Analisar automaticamente somente na minha vez<span class="check-sub">Aguarda o adversário mover e já calcula sua próxima jogada; limpa setas na vez dele.</span></span>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" id="autoStartWhite" checked>
+        <span>Iniciar análise automaticamente quando eu jogar de Brancas<span class="check-sub">Sugere a melhor abertura assim que a partida começa com você de Brancas.</span></span>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" id="showTop3Arrows" checked>
+        <span>Mostrar Top 3 setas (MultiPV)<span class="check-sub">Desenha as 3 melhores possibilidades no tabuleiro (verde, azul, âmbar).</span></span>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" id="showThreatArrow" checked>
+        <span>Destacar ameaça do adversário<span class="check-sub">Exibe alerta e seta vermelha tracejada quando houver ameaça tática forte.</span></span>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" id="deepModeDefault">
+        <span>Ativar Modo Super-GM por padrão<span class="check-sub">Concentra 100% da CPU no lance #1 (força máxima).</span></span>
+      </label>
     </div>
 
     <details id="remoto">
@@ -148,6 +181,12 @@
   var threadsHintEl = document.getElementById('threadsHint');
   var hashEl = document.getElementById('hashMb');
   var syzygyEl = document.getElementById('useSyzygy');
+  var autoAnalyzeEl = document.getElementById('autoAnalyze');
+  var onlyMyTurnEl = document.getElementById('onlyMyTurn');
+  var autoStartWhiteEl = document.getElementById('autoStartWhite');
+  var showTop3ArrowsEl = document.getElementById('showTop3Arrows');
+  var showThreatArrowEl = document.getElementById('showThreatArrow');
+  var deepModeDefaultEl = document.getElementById('deepModeDefault');
   var statusEl = document.getElementById('status');
   var savedBannerEl = document.getElementById('savedBanner');
   var btnEl = document.getElementById('btnSalvar');
@@ -220,6 +259,12 @@
     if (typeof cfg.stockfish_threads === 'number') threadsEl.value = cfg.stockfish_threads;
     if (typeof cfg.stockfish_hash === 'number') hashEl.value = cfg.stockfish_hash;
     if (typeof cfg.use_syzygy_tb === 'boolean') syzygyEl.checked = cfg.use_syzygy_tb;
+    if (typeof cfg.auto_analyze === 'boolean') autoAnalyzeEl.checked = cfg.auto_analyze;
+    if (typeof cfg.only_my_turn === 'boolean') onlyMyTurnEl.checked = cfg.only_my_turn;
+    if (typeof cfg.auto_start_white === 'boolean') autoStartWhiteEl.checked = cfg.auto_start_white;
+    if (typeof cfg.show_top3_arrows === 'boolean') showTop3ArrowsEl.checked = cfg.show_top3_arrows;
+    if (typeof cfg.show_threat_arrow === 'boolean') showThreatArrowEl.checked = cfg.show_threat_arrow;
+    if (typeof cfg.deep_mode_default === 'boolean') deepModeDefaultEl.checked = cfg.deep_mode_default;
     if (cfg.effective_threads && cfg.cpu_count) {
       threadsHintEl.textContent = 'Ativo agora: ' + cfg.effective_threads + ' threads (de ' + cfg.cpu_count + ' núcleos detectados). 0 = automático.';
     }
@@ -264,6 +309,12 @@
       stockfish_threads: isNaN(parsedThreads) ? 0 : Math.max(0, Math.min(32, parsedThreads)),
       stockfish_hash: isNaN(parsedHash) ? 256 : Math.max(16, Math.min(2048, parsedHash)),
       use_syzygy_tb: !!syzygyEl.checked,
+      auto_analyze: !!autoAnalyzeEl.checked,
+      only_my_turn: !!onlyMyTurnEl.checked,
+      auto_start_white: !!autoStartWhiteEl.checked,
+      show_top3_arrows: !!showTop3ArrowsEl.checked,
+      show_threat_arrow: !!showThreatArrowEl.checked,
+      deep_mode_default: !!deepModeDefaultEl.checked,
       api_access_token: tokenPayload
     };
 

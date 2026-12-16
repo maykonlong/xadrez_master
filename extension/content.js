@@ -1,28 +1,81 @@
 /**
- * Chess Pro Assistant v2.0 - Content Script (Chess.com + Lichess)
- * DOM -> FEN (with castling inference & accurate turn detection),
- * MultiPV Top-3 arrows + threat arrow, Eval bar, WDL bar, PV line, motifs & Coach card.
+ * Chess Pro Assistant v2.2 - Smart Turn & Super-GM Content Script (Chess.com + Lichess)
+ * - Smart turn engine: detects White start, opponent movement (via piece-diff + clock + highlight),
+ *   auto-analyzes on player's turn, clears stale arrows on opponent's turn, never drops fast moves.
+ * - Keeps manual Analyze (Alt+X), GM mode toggle, Auto/Manual toggle, and live config.html sync.
  */
 (function () {
   'use strict';
 
   var DEFAULT_API = 'http://127.0.0.1:8000';
+  var INITIAL_PLACEMENT = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
+
   var settings = {
     serverUrl: DEFAULT_API,
     apiToken: '',
+    autoAnalyze: true,
+    onlyMyTurn: true,
+    autoStartWhite: true,
     deepMode: false,
     showTop3Arrows: true,
-    showThreatArrow: true
+    showThreatArrow: true,
+    localOverrideAt: 0
   };
 
   var site = location.hostname.indexOf('lichess') >= 0 ? 'lichess.org' : 'www.chess.com';
   var PIECE_LETTER = { pawn: 'p', knight: 'n', bishop: 'b', rook: 'r', queen: 'q', king: 'k' };
   var FILES = 'abcdefgh';
 
-  // ---------- Settings sync ----------
+  // Smart board state tracking across moves
+  var lastStableRows = null;
+  var lastStablePlacement = '';
+  var lastKnownTurn = 'w';
+  var lastAnalysis = null;
+  var lastPos = null;
+
+  // ---------- Settings sync (chrome.storage.sync + config.html live sync) ----------
   function normalizeUrl(raw) {
     var u = String(raw || '').trim().replace(/\/+$/, '');
     return u || DEFAULT_API;
+  }
+
+  function saveLocalSettings(patch) {
+    var next = Object.assign({}, patch, { localOverrideAt: Date.now() });
+    Object.keys(next).forEach(function (k) { settings[k] = next[k]; });
+    updateHeaderButtons();
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.sync) {
+      chrome.storage.sync.set(next);
+    }
+  }
+
+  function applyServerUx(ux) {
+    if (!ux || typeof ux !== 'object') return;
+    var serverTs = Number(ux.config_updated_at || 0);
+    if (serverTs <= 0 || serverTs <= (settings.localOverrideAt || 0)) return;
+
+    settings.autoAnalyze = ux.auto_analyze !== false;
+    settings.onlyMyTurn = ux.only_my_turn !== false;
+    settings.autoStartWhite = ux.auto_start_white !== false;
+    settings.showTop3Arrows = ux.show_top3_arrows !== false;
+    settings.showThreatArrow = ux.show_threat_arrow !== false;
+    settings.deepMode = !!ux.deep_mode_default;
+    settings.localOverrideAt = serverTs;
+
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.sync) {
+      chrome.storage.sync.set({
+        autoAnalyze: settings.autoAnalyze,
+        onlyMyTurn: settings.onlyMyTurn,
+        autoStartWhite: settings.autoStartWhite,
+        showTop3Arrows: settings.showTop3Arrows,
+        showThreatArrow: settings.showThreatArrow,
+        deepMode: settings.deepMode,
+        localOverrideAt: serverTs
+      });
+    }
+    updateHeaderButtons();
+    if (lastAnalysis && lastPos) {
+      drawArrows(lastAnalysis.candidates, lastAnalysis.threat, lastPos.flipped, null);
+    }
   }
 
   function loadSettings(cb) {
@@ -31,17 +84,25 @@
         {
           serverUrl: DEFAULT_API,
           apiToken: '',
+          autoAnalyze: true,
+          onlyMyTurn: true,
+          autoStartWhite: true,
           deepMode: false,
           showTop3Arrows: true,
-          showThreatArrow: true
+          showThreatArrow: true,
+          localOverrideAt: 0
         },
         function (items) {
           settings.serverUrl = normalizeUrl(items.serverUrl);
           settings.apiToken = String(items.apiToken || '').trim();
+          settings.autoAnalyze = items.autoAnalyze !== false;
+          settings.onlyMyTurn = items.onlyMyTurn !== false;
+          settings.autoStartWhite = items.autoStartWhite !== false;
           settings.deepMode = !!items.deepMode;
           settings.showTop3Arrows = items.showTop3Arrows !== false;
           settings.showThreatArrow = items.showThreatArrow !== false;
-          updateGmBtn();
+          settings.localOverrideAt = Number(items.localOverrideAt || 0);
+          updateHeaderButtons();
           if (cb) cb();
         }
       );
@@ -49,16 +110,17 @@
         if (area !== 'sync') return;
         if (changes.serverUrl) settings.serverUrl = normalizeUrl(changes.serverUrl.newValue);
         if (changes.apiToken) settings.apiToken = String(changes.apiToken.newValue || '').trim();
-        if (changes.deepMode) {
-          settings.deepMode = !!changes.deepMode.newValue;
-          updateGmBtn();
-        }
+        if (changes.autoAnalyze) settings.autoAnalyze = changes.autoAnalyze.newValue !== false;
+        if (changes.onlyMyTurn) settings.onlyMyTurn = changes.onlyMyTurn.newValue !== false;
+        if (changes.autoStartWhite) settings.autoStartWhite = changes.autoStartWhite.newValue !== false;
+        if (changes.deepMode) settings.deepMode = !!changes.deepMode.newValue;
         if (changes.showTop3Arrows) settings.showTop3Arrows = changes.showTop3Arrows.newValue !== false;
         if (changes.showThreatArrow) settings.showThreatArrow = changes.showThreatArrow.newValue !== false;
+        if (changes.localOverrideAt) settings.localOverrideAt = Number(changes.localOverrideAt.newValue || 0);
+        updateHeaderButtons();
         if (lastAnalysis && lastPos) {
           drawArrows(lastAnalysis.candidates, lastAnalysis.threat, lastPos.flipped, null);
         }
-        checkHealth();
       });
     } else if (cb) {
       cb();
@@ -99,11 +161,32 @@
       });
   }
 
-  // ---------- Board & FEN helpers ----------
+  // ---------- Board & Smart Turn Helpers ----------
   function boardArray() {
     var rows = [];
     for (var r = 0; r < 8; r++) rows.push(['', '', '', '', '', '', '', '']);
     return rows;
+  }
+
+  function cloneRows(rows) {
+    return rows.map(function (row) { return row.slice(); });
+  }
+
+  function placementFromRows(rows) {
+    var parts = [];
+    for (var r = 7; r >= 0; r--) {
+      var line = '';
+      var empty = 0;
+      for (var f = 0; f < 8; f++) {
+        var p = rows[r][f];
+        if (!p) { empty++; continue; }
+        if (empty) { line += empty; empty = 0; }
+        line += p;
+      }
+      if (empty) line += empty;
+      parts.push(line);
+    }
+    return parts.join('/');
   }
 
   function inferCastlingRights(rows) {
@@ -119,22 +202,9 @@
     return rights || '-';
   }
 
-  function fenFromRows(rows, turn, castling, ep) {
-    var parts = [];
-    for (var r = 7; r >= 0; r--) {
-      var line = '';
-      var empty = 0;
-      for (var f = 0; f < 8; f++) {
-        var p = rows[r][f];
-        if (!p) { empty++; continue; }
-        if (empty) { line += empty; empty = 0; }
-        line += p;
-      }
-      if (empty) line += empty;
-      parts.push(line);
-    }
+  function fenFromPlacement(placement, rows, turn, castling, ep) {
     var castleStr = castling || inferCastlingRights(rows);
-    return parts.join('/') + ' ' + turn + ' ' + castleStr + ' ' + (ep || '-') + ' 0 1';
+    return placement + ' ' + turn + ' ' + castleStr + ' ' + (ep || '-') + ' 0 1';
   }
 
   function parseClasses(el) {
@@ -158,6 +228,58 @@
     return c === 'w' ? 'b' : 'w';
   }
 
+  /**
+   * Detect which side just moved by diffing previous 8x8 board vs current 8x8 board.
+   * Works reliably even without clocks (bots, untimed games, puzzles, analysis boards).
+   */
+  function inferTurnFromDiff(prevRows, currRows) {
+    if (!prevRows) return null;
+    var whiteAppeared = 0;
+    var blackAppeared = 0;
+    var totalChanged = 0;
+
+    for (var r = 0; r < 8; r++) {
+      for (var f = 0; f < 8; f++) {
+        var prev = prevRows[r][f];
+        var curr = currRows[r][f];
+        if (prev === curr) continue;
+        totalChanged++;
+        if (curr) {
+          if (curr === curr.toUpperCase()) whiteAppeared++;
+          else blackAppeared++;
+        }
+      }
+    }
+
+    // Ignore completely unrelated board resets (>4 squares changed) or identical boards
+    if (totalChanged === 0 || totalChanged > 4) return null;
+    if (whiteAppeared > 0 && blackAppeared === 0) return 'b'; // White just moved -> Black's turn
+    if (blackAppeared > 0 && whiteAppeared === 0) return 'w'; // Black just moved -> White's turn
+    return null;
+  }
+
+  function resolveSmartTurn(placement, rows, myColor, clockTurn, highlightTurn) {
+    // 1. Initial position is ALWAYS White's turn (even before clocks start)
+    if (placement === INITIAL_PLACEMENT) {
+      lastStableRows = cloneRows(rows);
+      lastStablePlacement = placement;
+      lastKnownTurn = 'w';
+      return { turn: 'w', moved: false };
+    }
+
+    var boardChanged = placement !== lastStablePlacement;
+    var diffTurn = boardChanged ? inferTurnFromDiff(lastStableRows, rows) : null;
+
+    var resolved = clockTurn || diffTurn || highlightTurn || (boardChanged ? otherColor(lastKnownTurn) : lastKnownTurn) || myColor;
+
+    if (boardChanged) {
+      lastStableRows = cloneRows(rows);
+      lastStablePlacement = placement;
+    }
+    lastKnownTurn = resolved;
+    return { turn: resolved, moved: boardChanged };
+  }
+
   // ---------- Chess.com Parser ----------
   function parseChessCom() {
     var board = document.querySelector('.board, .chess-board, #board, [data-board-id], wc-chess-board');
@@ -166,8 +288,7 @@
       !!document.querySelector('div.board.flipped, .board-view.board.flipped, wc-chess-board.flipped');
     var rows = boardArray();
     var pieceCount = 0;
-    var pieces = board.querySelectorAll('.piece');
-    pieces.forEach(function (el) {
+    board.querySelectorAll('.piece').forEach(function (el) {
       var classes = parseClasses(el);
       var piece = null;
       var sqName = null;
@@ -184,16 +305,28 @@
       pieceCount++;
     });
     if (pieceCount < 2 || !hasBothKings(rows)) return null;
-    var turn = detectChessComTurn(board, flipped, rows);
-    return { fen: fenFromRows(rows, turn), flipped: flipped, turn: turn };
+
+    var myColor = flipped ? 'b' : 'w';
+    var placement = placementFromRows(rows);
+    var signals = detectChessComSignals(board, flipped, rows, myColor);
+    var smart = resolveSmartTurn(placement, rows, myColor, signals.clockTurn, signals.highlightTurn);
+
+    return {
+      fen: fenFromPlacement(placement, rows, smart.turn),
+      placement: placement,
+      flipped: flipped,
+      myColor: myColor,
+      turn: smart.turn,
+      moved: smart.moved
+    };
   }
 
-  function detectChessComTurn(board, flipped, rows) {
-    var myColor = flipped ? 'b' : 'w';
+  function detectChessComSignals(board, flipped, rows, myColor) {
+    var clockTurn = null;
+    var highlightTurn = null;
     var boardRect = board.getBoundingClientRect();
     var boardMidY = boardRect.top + boardRect.height / 2;
 
-    // 1) Active clock position relative to the board midpoint
     var activeClock = document.querySelector(
       '[data-testid="clock-player-turn"], .clock-player-turn, .clock-component.clock-player-turn'
     );
@@ -201,11 +334,10 @@
       var cRect = activeClock.getBoundingClientRect();
       if (cRect.height > 0) {
         var clockMidY = cRect.top + cRect.height / 2;
-        return clockMidY >= boardMidY ? myColor : otherColor(myColor);
+        clockTurn = clockMidY >= boardMidY ? myColor : otherColor(myColor);
       }
     }
 
-    // 2) Last move highlight: whichever highlighted square currently holds a piece moved last
     var hl = board.querySelectorAll('.highlight');
     if (hl.length) {
       for (var i = 0; i < hl.length; i++) {
@@ -215,12 +347,13 @@
         var r = parseInt(cm[2], 10) - 1;
         if (r >= 0 && r <= 7 && f >= 0 && f <= 7 && rows[r][f]) {
           var movedColor = rows[r][f] === rows[r][f].toUpperCase() ? 'w' : 'b';
-          return otherColor(movedColor);
+          highlightTurn = otherColor(movedColor);
+          break;
         }
       }
     }
 
-    return myColor;
+    return { clockTurn: clockTurn, highlightTurn: highlightTurn };
   }
 
   // ---------- Lichess Parser ----------
@@ -255,22 +388,32 @@
     });
 
     if (pieceCount < 2 || !hasBothKings(rows)) return null;
-    var turn = detectLichessTurn(board, flipped, rows, cell);
-    return { fen: fenFromRows(rows, turn), flipped: flipped, turn: turn };
+
+    var myColor = flipped ? 'b' : 'w';
+    var placement = placementFromRows(rows);
+    var signals = detectLichessSignals(board, flipped, rows, cell, myColor);
+    var smart = resolveSmartTurn(placement, rows, myColor, signals.clockTurn, signals.highlightTurn);
+
+    return {
+      fen: fenFromPlacement(placement, rows, smart.turn),
+      placement: placement,
+      flipped: flipped,
+      myColor: myColor,
+      turn: smart.turn,
+      moved: smart.moved
+    };
   }
 
-  function detectLichessTurn(board, flipped, rows, cell) {
-    var myColor = flipped ? 'b' : 'w';
+  function detectLichessSignals(board, flipped, rows, cell, myColor) {
+    var clockTurn = null;
+    var highlightTurn = null;
 
-    // 1) Running clock on bottom vs top
     if (document.querySelector('.rclock-bottom.running, .rclock-bottom .rclock-turn')) {
-      return myColor;
-    }
-    if (document.querySelector('.rclock-top.running, .rclock-top .rclock-turn')) {
-      return otherColor(myColor);
+      clockTurn = myColor;
+    } else if (document.querySelector('.rclock-top.running, .rclock-top .rclock-turn')) {
+      clockTurn = otherColor(myColor);
     }
 
-    // 2) Last move squares on cg-board
     var lastMoves = board.querySelectorAll('square.last-move');
     if (lastMoves.length && cell > 0) {
       for (var i = 0; i < lastMoves.length; i++) {
@@ -282,12 +425,13 @@
         var rank = flipped ? row : 7 - row;
         if (file >= 0 && file <= 7 && rank >= 0 && rank <= 7 && rows[rank][file]) {
           var movedColor = rows[rank][file] === rows[rank][file].toUpperCase() ? 'w' : 'b';
-          return otherColor(movedColor);
+          highlightTurn = otherColor(movedColor);
+          break;
         }
       }
     }
 
-    return myColor;
+    return { clockTurn: clockTurn, highlightTurn: highlightTurn };
   }
 
   function parsePosition() {
@@ -376,13 +520,11 @@
     addMarker(defs, ns, THREAT_STYLE.id, THREAT_STYLE.color);
     svg.appendChild(defs);
 
-    // Draw threat arrow first (underneath primary moves)
     if (settings.showThreatArrow && threat && threat.from && threat.to) {
       var threatOp = highlightUci ? (highlightUci === 'THREAT' ? 1.0 : 0.15) : 0.85;
       appendArrowLine(svg, ns, threat.from, threat.to, flipped, THREAT_STYLE, threatOp);
     }
 
-    // Draw #3 -> #2 -> #1 so #1 is always on top
     for (var i = visibleList.length - 1; i >= 0; i--) {
       var c = visibleList[i];
       if (!c || !c.from || !c.to || c.from === 'N/A') continue;
@@ -404,6 +546,7 @@
   var statusDotEl = null;
   var depthBadgeEl = null;
   var evalBadgeEl = null;
+  var autoBtnEl = null;
   var gmBtnEl = null;
   var contextBarEl = null;
   var evalBarWhiteEl = null;
@@ -415,15 +558,22 @@
   var candsEl = null;
   var threatEl = null;
 
-  var lastAnalysis = null;
-  var lastPos = null;
-
-  function updateGmBtn() {
-    if (!gmBtnEl) return;
-    gmBtnEl.classList.toggle('active', !!settings.deepMode);
-    gmBtnEl.title = settings.deepMode
-      ? 'Modo Super-GM ATIVO (100% CPU focado no #1)'
-      : 'Ativar Modo Super-GM (100% CPU focado no #1)';
+  function updateHeaderButtons() {
+    if (gmBtnEl) {
+      gmBtnEl.classList.toggle('active', !!settings.deepMode);
+      gmBtnEl.title = settings.deepMode
+        ? 'Modo Super-GM ATIVO (100% CPU focado no #1)'
+        : 'Ativar Modo Super-GM (100% CPU focado no #1)';
+    }
+    if (autoBtnEl) {
+      autoBtnEl.classList.toggle('active', !!settings.autoAnalyze);
+      autoBtnEl.textContent = settings.autoAnalyze ? 'AUTO' : 'MANUAL';
+      autoBtnEl.title = settings.autoAnalyze
+        ? (settings.onlyMyTurn
+          ? 'Análise automática ATIVA (só na sua vez) — clique para modo manual'
+          : 'Análise automática ATIVA (ambos os lados) — clique para modo manual')
+        : 'Modo manual ATIVO — clique para reativar análise automática';
+    }
   }
 
   function el(tag, className, text) {
@@ -438,7 +588,6 @@
     var wrap = el('div');
     wrap.id = 'chess-pro-overlay';
 
-    // Header
     var header = el('div');
     header.id = 'chess-pro-header';
     var title = el('div');
@@ -456,40 +605,38 @@
     title.appendChild(evalBadgeEl);
 
     var headerRight = el('div', 'chess-pro-header-right');
+    autoBtnEl = el('button', 'chess-pro-auto-btn', 'AUTO');
+    autoBtnEl.type = 'button';
     gmBtnEl = el('button', 'chess-pro-gm-btn', 'GM');
     gmBtnEl.type = 'button';
-    updateGmBtn();
     var minBtn = el('button', '', '—');
     minBtn.id = 'chess-pro-minimize';
     minBtn.title = 'Minimizar/esconder';
+    headerRight.appendChild(autoBtnEl);
     headerRight.appendChild(gmBtnEl);
     headerRight.appendChild(minBtn);
     header.appendChild(title);
     header.appendChild(headerRight);
+    updateHeaderButtons();
 
-    // Content
     var content = el('div');
     content.id = 'chess-pro-content';
 
-    // Context Bar (Game Phase + Opening ECO + Syzygy TB)
     contextBarEl = el('div', 'chess-pro-context-bar');
     contextBarEl.style.display = 'none';
     content.appendChild(contextBarEl);
 
-    // Eval Bar
     var evalBarTrack = el('div', 'chess-pro-evalbar-track');
     evalBarWhiteEl = el('div', 'chess-pro-evalbar-white');
     evalBarWhiteEl.style.width = '50%';
     evalBarTrack.appendChild(evalBarWhiteEl);
     content.appendChild(evalBarTrack);
 
-    // WDL Bar
     wdlWrapEl = el('div', 'chess-pro-wdl-wrap');
     wdlWrapEl.style.display = 'none';
     content.appendChild(wdlWrapEl);
 
-    // Primary Move + Motifs + Coach
-    moveBoxEl = el('div', 'chess-pro-move-display', 'Aguardando posição...');
+    moveBoxEl = el('div', 'chess-pro-move-display', 'Aguardando tabuleiro...');
     content.appendChild(moveBoxEl);
 
     motifsEl = el('div', 'chess-pro-motifs');
@@ -500,12 +647,10 @@
     coachEl.style.display = 'none';
     content.appendChild(coachEl);
 
-    // PV Line
     pvBoxEl = el('div', 'chess-pro-pv');
     pvBoxEl.style.display = 'none';
     content.appendChild(pvBoxEl);
 
-    // Threat Banner
     threatEl = el('div', 'chess-pro-threat');
     threatEl.style.display = 'none';
     threatEl.addEventListener('mouseenter', function () {
@@ -516,12 +661,10 @@
     });
     content.appendChild(threatEl);
 
-    // Top 3 Candidates
     candsEl = el('div', 'chess-pro-candidates');
     candsEl.style.display = 'none';
     content.appendChild(candsEl);
 
-    // Actions
     var actions = el('div', 'chess-pro-actions');
     var forceBtn = el('button', 'chess-pro-btn primary', 'Analisar (Alt+X)');
     forceBtn.id = 'chess-pro-force';
@@ -538,12 +681,17 @@
     document.body.appendChild(wrap);
     cardEl = wrap;
 
-    gmBtnEl.addEventListener('click', function () {
-      settings.deepMode = !settings.deepMode;
-      updateGmBtn();
-      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.sync) {
-        chrome.storage.sync.set({ deepMode: settings.deepMode });
+    autoBtnEl.addEventListener('click', function () {
+      saveLocalSettings({ autoAnalyze: !settings.autoAnalyze });
+      if (settings.autoAnalyze) {
+        lastFenSent = '';
+        analyze(false);
+      } else {
+        setWaitingState('Modo manual ativo — clique em Analisar (Alt+X) para ver as possibilidades.', 'Manual');
       }
+    });
+    gmBtnEl.addEventListener('click', function () {
+      saveLocalSettings({ deepMode: !settings.deepMode });
       analyze(true);
     });
     minBtn.addEventListener('click', function () {
@@ -555,7 +703,6 @@
       window.open(settings.serverUrl + '/', '_blank');
     });
 
-    checkHealth();
     return cardEl;
   }
 
@@ -564,15 +711,27 @@
     if (statusDotEl) statusDotEl.className = on ? 'online' : 'offline';
   }
 
-  function setSimpleMessage(msg) {
+  function setWaitingState(msg, pillLabel) {
     ensureCard();
     moveBoxEl.textContent = msg;
-    if (contextBarEl) contextBarEl.style.display = 'none';
     motifsEl.style.display = 'none';
     coachEl.style.display = 'none';
     pvBoxEl.style.display = 'none';
     candsEl.style.display = 'none';
     threatEl.style.display = 'none';
+    if (contextBarEl) {
+      contextBarEl.textContent = '';
+      if (pillLabel) {
+        contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill waiting', pillLabel));
+        contextBarEl.style.display = '';
+      } else {
+        contextBarEl.style.display = 'none';
+      }
+    }
+  }
+
+  function setSimpleMessage(msg) {
+    setWaitingState(msg, null);
     wdlWrapEl.style.display = 'none';
     depthBadgeEl.style.display = 'none';
     evalBadgeEl.style.display = 'none';
@@ -598,7 +757,6 @@
     lastAnalysis = d;
     lastPos = pos;
 
-    // Eval badge + depth + bar
     if (d.eval && d.eval !== 'N/A') {
       evalBadgeEl.style.display = '';
       evalBadgeEl.textContent = d.eval;
@@ -620,7 +778,6 @@
     var whitePct = typeof d.eval_bar === 'number' ? d.eval_bar : 50;
     evalBarWhiteEl.style.width = whitePct + '%';
 
-    // WDL bar
     if (d.wdl && typeof d.wdl.win === 'number') {
       wdlWrapEl.style.display = '';
       wdlWrapEl.textContent = '';
@@ -645,33 +802,32 @@
       wdlWrapEl.style.display = 'none';
     }
 
-    // Context Bar (Game phase + Opening + Syzygy Tablebase)
     if (contextBarEl) {
       contextBarEl.textContent = '';
       var hasCtx = false;
+      var turnPillText = pos.turn === pos.myColor
+        ? ('Sua vez (' + (pos.myColor === 'w' ? 'Brancas' : 'Pretas') + ')')
+        : ('Vez das ' + (pos.turn === 'w' ? 'Brancas' : 'Pretas'));
+      contextBarEl.appendChild(el('span', pos.turn === pos.myColor ? 'chess-pro-ctx-pill myturn' : 'chess-pro-ctx-pill phase', turnPillText));
+      hasCtx = true;
+
       if (d.phase) {
         contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill phase', d.phase));
-        hasCtx = true;
       }
       if (d.tablebase) {
         contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill tb', 'Tablebase 7p (Perfeito)'));
-        hasCtx = true;
       } else if (d.opening && d.opening.name) {
         var openLabel = (d.opening.eco ? d.opening.eco + ' · ' : '') + d.opening.name;
         contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill opening', openLabel));
-        hasCtx = true;
       }
       if (d.deep_mode && !d.tablebase) {
         contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill gm', 'Super-GM'));
-        hasCtx = true;
       }
       contextBarEl.style.display = hasCtx ? '' : 'none';
     }
 
-    // Primary move
     renderFormattedMove(moveBoxEl, d.display || 'Sem sugestão no momento.');
 
-    // Motif chips
     if (Array.isArray(d.motifs) && d.motifs.length) {
       motifsEl.style.display = '';
       motifsEl.textContent = '';
@@ -683,7 +839,6 @@
       motifsEl.style.display = 'none';
     }
 
-    // Coach explanation
     if (d.coach) {
       coachEl.style.display = '';
       coachEl.textContent = d.coach;
@@ -691,7 +846,6 @@
       coachEl.style.display = 'none';
     }
 
-    // PV line
     if (Array.isArray(d.pv_pt) && d.pv_pt.length) {
       pvBoxEl.style.display = '';
       pvBoxEl.textContent = '';
@@ -701,7 +855,6 @@
       pvBoxEl.style.display = 'none';
     }
 
-    // Threat banner
     if (d.threat && d.threat.description) {
       threatEl.style.display = '';
       renderFormattedMove(threatEl, '⚠ ' + d.threat.description);
@@ -709,11 +862,10 @@
       threatEl.style.display = 'none';
     }
 
-    // Top 3 Candidates
     if (Array.isArray(d.candidates) && d.candidates.length > 1) {
       candsEl.style.display = '';
       candsEl.textContent = '';
-      candsEl.appendChild(el('div', 'chess-pro-cands-title', 'Top ' + d.candidates.length + ' lances candidatos'));
+      candsEl.appendChild(el('div', 'chess-pro-cands-title', 'Top ' + d.candidates.length + ' possibilidades'));
       d.candidates.forEach(function (c, idx) {
         var row = el('div', 'chess-pro-cand-row rank-' + (idx + 1));
         var left = el('span', 'chess-pro-cand-move');
@@ -741,36 +893,84 @@
     drawArrows(d.candidates, d.threat, pos.flipped, null);
   }
 
-  function checkHealth() {
+  function checkHealth(onDone) {
     apiRequest('/health', 'GET', null, function (res) {
       var ok = !!(res && res.ok && res.data);
       setOnline(ok);
+      if (ok && res.data.ux) {
+        applyServerUx(res.data.ux);
+      }
       if (ok && res.data.engine_ready === false) {
         setSimpleMessage('Servidor no ar, mas o Stockfish não foi encontrado. Rode o iniciar.bat.');
       } else if (ok && res.data.auth_required && !settings.apiToken) {
         setSimpleMessage('Servidor exige Token de acesso remoto. Configure no ícone da extensão.');
       }
+      if (onDone) onDone(ok);
     });
   }
 
-  // ---------- Analysis Loop ----------
+  // ---------- Smart Analysis Loop (Zero-Drop Request Queue) ----------
   var analyzing = false;
+  var pendingRecheck = false;
+  var requestSeq = 0;
   var lastFenSent = '';
 
   function analyze(force) {
     ensureCard();
-    if (analyzing) return;
     var pos = parsePosition();
     if (!pos) {
-      setSimpleMessage('Tabuleiro não encontrado nesta página.');
+      if (force) setSimpleMessage('Tabuleiro não encontrado nesta página.');
       return;
     }
-    if (!force && pos.fen === lastFenSent) return;
+
+    // Automatic mode smart gates (manual force=true ALWAYS bypasses these!)
+    if (!force) {
+      if (!settings.autoAnalyze) {
+        if (pos.moved) {
+          removeArrow();
+          lastFenSent = '';
+          setWaitingState('Posição atualizada — clique em Analisar (Alt+X) para ver as possibilidades.', 'Modo manual');
+        }
+        return;
+      }
+
+      var isInitial = pos.placement === INITIAL_PLACEMENT;
+      if (isInitial && pos.myColor === 'w' && !settings.autoStartWhite) {
+        removeArrow();
+        setWaitingState('Você inicia de Brancas — clique em Analisar (Alt+X) quando quiser.', 'Sua vez (Brancas)');
+        return;
+      }
+
+      if (settings.onlyMyTurn && pos.turn !== pos.myColor) {
+        removeArrow();
+        lastFenSent = '';
+        var waitMsg = isInitial
+          ? 'Você está de Pretas — aguardando o 1º lance das Brancas...'
+          : 'Aguardando jogada do adversário...';
+        setWaitingState(waitMsg, 'Vez do adversário');
+        return;
+      }
+
+      if (pos.fen === lastFenSent) return;
+    }
+
+    // If a search is already in progress, queue an immediate recheck instead of dropping the move!
+    if (analyzing) {
+      pendingRecheck = true;
+      return;
+    }
+
     lastFenSent = pos.fen;
     analyzing = true;
-    moveBoxEl.textContent = settings.deepMode
-      ? 'Calculando (Modo Super-GM — profundidade máxima)...'
-      : 'Analisando (Stockfish MultiPV)...';
+    pendingRecheck = false;
+    var mySeq = ++requestSeq;
+
+    var statusLabel = pos.placement === INITIAL_PLACEMENT && pos.myColor === 'w'
+      ? 'Você inicia de Brancas — calculando melhor abertura...'
+      : (settings.deepMode
+        ? 'Calculando (Modo Super-GM — profundidade máxima)...'
+        : 'Analisando sua próxima jogada (Top 3)...');
+    moveBoxEl.textContent = statusLabel;
 
     apiRequest(
       '/best-move',
@@ -784,6 +984,18 @@
       },
       function (res) {
         analyzing = false;
+
+        // If a newer move arrived while Stockfish was computing, discard stale result and analyze immediately
+        if (mySeq !== requestSeq || pendingRecheck) {
+          var latest = parsePosition();
+          if (latest && latest.fen !== pos.fen) {
+            pendingRecheck = false;
+            setTimeout(function () { analyze(false); }, 60);
+            return;
+          }
+          pendingRecheck = false;
+        }
+
         if (!res || !res.data) {
           setOnline(false);
           setSimpleMessage('Servidor offline em ' + settings.serverUrl + '. Rode o iniciar.bat ou verifique o túnel remoto.');
@@ -811,7 +1023,7 @@
   var debounceTimer = null;
   function scheduleAnalyze() {
     clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(function () { analyze(false); }, 380);
+    debounceTimer = setTimeout(function () { analyze(false); }, 320);
   }
 
   function initObserver() {
@@ -820,8 +1032,19 @@
     ensureCard();
     var observer = new MutationObserver(function () { scheduleAnalyze(); });
     observer.observe(target, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
-    analyze(false);
+
+    // Sync config.html preferences first, then trigger initial smart check (e.g., White opening!)
+    checkHealth(function () {
+      analyze(false);
+    });
   }
+
+  // Re-sync config.html changes automatically when switching back to this tab
+  window.addEventListener('focus', function () {
+    checkHealth(function () {
+      if (settings.autoAnalyze) scheduleAnalyze();
+    });
+  });
 
   window.addEventListener('keydown', function (e) {
     if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'x' || e.key === 'X')) {

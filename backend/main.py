@@ -7,6 +7,7 @@ WDL probabilities, opponent threat detection, AI Coach, and optional remote auth
 import os
 import hmac
 import math
+import time
 import asyncio
 import shutil
 from contextlib import asynccontextmanager
@@ -116,6 +117,16 @@ STOCKFISH_SKILL_LEVEL: int = _parse_int_env("STOCKFISH_SKILL_LEVEL", 20, 0, 20)
 STOCKFISH_THREADS: int = _parse_int_env("STOCKFISH_THREADS", 0, 0, 32)  # 0 = auto
 STOCKFISH_HASH: int = _parse_int_env("STOCKFISH_HASH", 256, 16, 2048)
 USE_SYZYGY_TB: bool = _parse_bool_env("USE_SYZYGY_TB", True)
+AUTO_ANALYZE: bool = _parse_bool_env("AUTO_ANALYZE", True)
+ONLY_MY_TURN: bool = _parse_bool_env("ONLY_MY_TURN", True)
+AUTO_START_WHITE: bool = _parse_bool_env("AUTO_START_WHITE", True)
+SHOW_TOP3_ARROWS: bool = _parse_bool_env("SHOW_TOP3_ARROWS", True)
+SHOW_THREAT_ARROW: bool = _parse_bool_env("SHOW_THREAT_ARROW", True)
+DEEP_MODE_DEFAULT: bool = _parse_bool_env("DEEP_MODE_DEFAULT", False)
+try:
+    CONFIG_UPDATED_AT: int = int(os.getenv("CONFIG_UPDATED_AT", "0"))
+except ValueError:
+    CONFIG_UPDATED_AT = 0
 AI_BASE_URL: str = normalize_ai_base_url(os.getenv("AI_BASE_URL", "https://openrouter.ai/api/v1"))
 AI_API_KEY: str = os.getenv("AI_API_KEY", "").strip()
 AI_MODEL: str = os.getenv("AI_MODEL", "openrouter/free").strip() or "openrouter/free"
@@ -157,6 +168,12 @@ class ConfigSaveRequest(BaseModel):
     stockfish_threads: int = Field(0, description="CPU threads (0 = auto)")
     stockfish_hash: int = Field(256, description="Transposition table Hash in MB (16-2048)")
     use_syzygy_tb: bool = Field(True, description="Enable 7-piece Syzygy endgame tablebase")
+    auto_analyze: bool = Field(True, description="Auto-analyze board changes")
+    only_my_turn: bool = Field(True, description="Only auto-analyze on player's own turn")
+    auto_start_white: bool = Field(True, description="Auto-analyze move 1 when playing White")
+    show_top3_arrows: bool = Field(True, description="Show Top 3 MultiPV arrows")
+    show_threat_arrow: bool = Field(True, description="Show opponent threat alert & arrow")
+    deep_mode_default: bool = Field(False, description="Enable Super-GM 100% #1 mode by default")
     api_access_token: str = Field("", description="Optional token to protect remote access (X-API-Key)")
 
 
@@ -582,18 +599,31 @@ async def add_private_network_access_header(request: Request, call_next):
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
+def _ux_payload() -> Dict[str, Any]:
+    return {
+        "auto_analyze": AUTO_ANALYZE,
+        "only_my_turn": ONLY_MY_TURN,
+        "auto_start_white": AUTO_START_WHITE,
+        "show_top3_arrows": SHOW_TOP3_ARROWS,
+        "show_threat_arrow": SHOW_THREAT_ARROW,
+        "deep_mode_default": DEEP_MODE_DEFAULT,
+        "config_updated_at": CONFIG_UPDATED_AT,
+    }
+
+
 @app.get("/health")
 async def health():
     return JSONResponse(
         content={
             "status": "ok",
-            "version": "2.1.0",
+            "version": "2.2.0",
             "engine": "stockfish",
             "engine_ready": engine is not None,
             "threads": effective_threads(),
             "hash_mb": STOCKFISH_HASH,
             "syzygy_enabled": USE_SYZYGY_TB,
             "auth_required": bool(API_ACCESS_TOKEN),
+            "ux": _ux_payload(),
         }
     )
 
@@ -615,6 +645,13 @@ def _write_env_file() -> None:
         f"STOCKFISH_THREADS={STOCKFISH_THREADS}",
         f"STOCKFISH_HASH={STOCKFISH_HASH}",
         f"USE_SYZYGY_TB={'true' if USE_SYZYGY_TB else 'false'}",
+        f"AUTO_ANALYZE={'true' if AUTO_ANALYZE else 'false'}",
+        f"ONLY_MY_TURN={'true' if ONLY_MY_TURN else 'false'}",
+        f"AUTO_START_WHITE={'true' if AUTO_START_WHITE else 'false'}",
+        f"SHOW_TOP3_ARROWS={'true' if SHOW_TOP3_ARROWS else 'false'}",
+        f"SHOW_THREAT_ARROW={'true' if SHOW_THREAT_ARROW else 'false'}",
+        f"DEEP_MODE_DEFAULT={'true' if DEEP_MODE_DEFAULT else 'false'}",
+        f"CONFIG_UPDATED_AT={CONFIG_UPDATED_AT}",
         f"AI_BASE_URL={AI_BASE_URL}",
         f"AI_API_KEY={AI_API_KEY}",
         f"AI_MODEL={AI_MODEL}",
@@ -643,6 +680,13 @@ async def get_config(request: Request):
             "cpu_count": os.cpu_count() or 4,
             "stockfish_hash": STOCKFISH_HASH,
             "use_syzygy_tb": USE_SYZYGY_TB,
+            "auto_analyze": AUTO_ANALYZE,
+            "only_my_turn": ONLY_MY_TURN,
+            "auto_start_white": AUTO_START_WHITE,
+            "show_top3_arrows": SHOW_TOP3_ARROWS,
+            "show_threat_arrow": SHOW_THREAT_ARROW,
+            "deep_mode_default": DEEP_MODE_DEFAULT,
+            "config_updated_at": CONFIG_UPDATED_AT,
             "ai_base_url": AI_BASE_URL,
             "ai_api_key_masked": masked_ai,
             "ai_model": AI_MODEL,
@@ -660,6 +704,8 @@ async def save_config(body: ConfigSaveRequest, request: Request):
 
     global STOCKFISH_PATH, STOCKFISH_TIME_LIMIT, STOCKFISH_SKILL_LEVEL
     global STOCKFISH_THREADS, STOCKFISH_HASH, USE_SYZYGY_TB
+    global AUTO_ANALYZE, ONLY_MY_TURN, AUTO_START_WHITE
+    global SHOW_TOP3_ARROWS, SHOW_THREAT_ARROW, DEEP_MODE_DEFAULT, CONFIG_UPDATED_AT
     global AI_BASE_URL, AI_API_KEY, AI_MODEL, API_ACCESS_TOKEN
 
     STOCKFISH_PATH = find_stockfish((body.stockfish_path or "").strip())
@@ -677,6 +723,13 @@ async def save_config(body: ConfigSaveRequest, request: Request):
     except (TypeError, ValueError):
         STOCKFISH_HASH = 256
     USE_SYZYGY_TB = bool(body.use_syzygy_tb)
+    AUTO_ANALYZE = bool(body.auto_analyze)
+    ONLY_MY_TURN = bool(body.only_my_turn)
+    AUTO_START_WHITE = bool(body.auto_start_white)
+    SHOW_TOP3_ARROWS = bool(body.show_top3_arrows)
+    SHOW_THREAT_ARROW = bool(body.show_threat_arrow)
+    DEEP_MODE_DEFAULT = bool(body.deep_mode_default)
+    CONFIG_UPDATED_AT = int(time.time() * 1000)
 
     AI_BASE_URL = normalize_ai_base_url(body.ai_base_url)
     if body.ai_api_key != KEEP_SENTINEL:
@@ -700,6 +753,7 @@ async def save_config(body: ConfigSaveRequest, request: Request):
             "effective_threads": effective_threads(),
             "stockfish_hash": STOCKFISH_HASH,
             "use_syzygy_tb": USE_SYZYGY_TB,
+            "ux": _ux_payload(),
             "auth_required": bool(API_ACCESS_TOKEN),
             "ai_api_key_masked": masked_ai,
             "api_access_token_masked": masked_token,

@@ -103,6 +103,30 @@
   gap: 6px;
 }
 
+.chess-pro-auto-btn {
+  background: #27272a;
+  border: 1px solid #3f3f46;
+  color: #a1a1aa;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  letter-spacing: 0.4px;
+  transition: all 0.15s ease;
+}
+
+.chess-pro-auto-btn:hover {
+  border-color: #81b64c;
+  color: #d9f99d;
+}
+
+.chess-pro-auto-btn.active {
+  background: rgba(129, 182, 76, 0.2);
+  border-color: #81b64c;
+  color: #bef264;
+}
+
 .chess-pro-gm-btn {
   background: #27272a;
   border: 1px solid #3f3f46;
@@ -142,6 +166,18 @@
   background: #242429;
   color: #a1a1aa;
   border: 1px solid #32323a;
+}
+
+.chess-pro-ctx-pill.myturn {
+  color: #bef264;
+  border-color: rgba(129, 182, 76, 0.4);
+  background: rgba(129, 182, 76, 0.14);
+}
+
+.chess-pro-ctx-pill.waiting {
+  color: #d4d4d8;
+  border-color: #3f3f46;
+  background: #27272a;
 }
 
 .chess-pro-ctx-pill.opening {

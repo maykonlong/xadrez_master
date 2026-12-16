@@ -9,6 +9,9 @@
 
   var serverUrlEl = document.getElementById('serverUrl');
   var apiTokenEl = document.getElementById('apiToken');
+  var autoAnalyzeEl = document.getElementById('autoAnalyze');
+  var onlyMyTurnEl = document.getElementById('onlyMyTurn');
+  var autoStartWhiteEl = document.getElementById('autoStartWhite');
   var deepModeEl = document.getElementById('deepMode');
   var showTop3El = document.getElementById('showTop3');
   var showThreatEl = document.getElementById('showThreat');
@@ -104,6 +107,9 @@
     {
       serverUrl: DEFAULT_SERVER,
       apiToken: '',
+      autoAnalyze: true,
+      onlyMyTurn: true,
+      autoStartWhite: true,
       deepMode: false,
       showTop3Arrows: true,
       showThreatArrow: true
@@ -111,6 +117,9 @@
     function (items) {
       serverUrlEl.value = items.serverUrl || DEFAULT_SERVER;
       apiTokenEl.value = items.apiToken || '';
+      autoAnalyzeEl.checked = items.autoAnalyze !== false;
+      onlyMyTurnEl.checked = items.onlyMyTurn !== false;
+      autoStartWhiteEl.checked = items.autoStartWhite !== false;
       deepModeEl.checked = !!items.deepMode;
       showTop3El.checked = items.showTop3Arrows !== false;
       showThreatEl.checked = items.showThreatArrow !== false;
@@ -132,9 +141,13 @@
         {
           serverUrl: url,
           apiToken: token,
+          autoAnalyze: autoAnalyzeEl.checked,
+          onlyMyTurn: onlyMyTurnEl.checked,
+          autoStartWhite: autoStartWhiteEl.checked,
           deepMode: deepModeEl.checked,
           showTop3Arrows: showTop3El.checked,
-          showThreatArrow: showThreatEl.checked
+          showThreatArrow: showThreatEl.checked,
+          localOverrideAt: Date.now()
         },
         function () {
           testConnection(url, token);
