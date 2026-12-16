@@ -17,6 +17,7 @@
   var showThreatEl = document.getElementById('showThreat');
   var btnSave = document.getElementById('btnSave');
   var btnOpenConfig = document.getElementById('btnOpenConfig');
+  var btnOpenStudy = document.getElementById('btnOpenStudy');
   var connStatus = document.getElementById('connStatus');
   var statusDot = document.getElementById('statusDot');
   var fenInput = document.getElementById('fenInput');
@@ -160,6 +161,13 @@
     var url = normalizeUrl(serverUrlEl.value);
     chrome.tabs.create({ url: url + '/' });
   });
+
+  if (btnOpenStudy) {
+    btnOpenStudy.addEventListener('click', function () {
+      var url = normalizeUrl(serverUrlEl.value);
+      chrome.tabs.create({ url: url + '/estudo' });
+    });
+  }
 
   btnAnalyzeFen.addEventListener('click', function () {
     var fen = fenInput.value.trim();

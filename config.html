@@ -39,8 +39,8 @@
 </head>
 <body>
 <div class="container">
-  <h1>Chess Pro Assistant v2.2</h1>
-  <p class="sub">Stockfish 17.1 NNUE multi-core, Tablebase Syzygy 7 peças (finais matematicamente perfeitos), livro de aberturas ECO, MultiPV, WDL e explicações de treinador.</p>
+  <h1>Chess Pro Assistant v3.0</h1>
+  <p class="sub">Modo Super-GM Pro nativo: setas instantâneas com IA assíncrona, pré-análise na vez do adversário (Pondering), Stockfish multi-core (512MB Hash), Tablebase Syzygy 7 peças e Livro de Mestres FIDE. <a href="/estudo" style="color:#81b64c;font-weight:600;text-decoration:none;">Abrir Tabuleiro de Estudos →</a></p>
   <div id="savedBanner" class="saved-banner"></div>
   <form id="form">
     <div class="grupo">
@@ -49,8 +49,8 @@
         <option value="custom">Personalizado (manter valores atuais)</option>
         <option value="fast">Rápido (0.8s · 256MB Hash · Multi-core)</option>
         <option value="balanced">Equilibrado (1.5s · 256MB Hash · Multi-core)</option>
-        <option value="supergm">Super-GM (2.5s · 512MB Hash · Força máxima 3600+ Elo)</option>
-        <option value="ultra">Ultra Profundo (4.0s · 1024MB Hash · Análise de torneio)</option>
+        <option value="supergm">Super-GM Pro (1.8s · 512MB Hash · Padrão nativo)</option>
+        <option value="ultra">Ultra Profundo (3.5s · 1024MB Hash · Análise de torneio)</option>
       </select>
     </div>
     <div class="grupo">
@@ -90,6 +90,14 @@
       <label class="check-row">
         <input type="checkbox" id="showThreatArrow" checked>
         <span>Destacar ameaça do adversário<span class="check-sub">Exibe alerta e seta vermelha tracejada quando houver ameaça tática forte.</span></span>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" id="enablePonder" checked>
+        <span>Pré-análise inteligente na vez do adversário (Pondering)<span class="check-sub">Pré-calcula sua resposta enquanto o adversário pensa para exibir a seta em menos de 10ms.</span></span>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" id="useMastersBook" checked>
+        <span>Livro de Aberturas de Mestres FIDE (2200+)<span class="check-sub">Identifica variantes exatas e estatísticas reais de Grandes Mestres nas aberturas.</span></span>
       </label>
       <label class="check-row">
         <input type="checkbox" id="deepModeDefault">
@@ -181,6 +189,8 @@
   var threadsHintEl = document.getElementById('threadsHint');
   var hashEl = document.getElementById('hashMb');
   var syzygyEl = document.getElementById('useSyzygy');
+  var enablePonderEl = document.getElementById('enablePonder');
+  var useMastersBookEl = document.getElementById('useMastersBook');
   var autoAnalyzeEl = document.getElementById('autoAnalyze');
   var onlyMyTurnEl = document.getElementById('onlyMyTurn');
   var autoStartWhiteEl = document.getElementById('autoStartWhite');
@@ -194,8 +204,8 @@
   var STRENGTH_PRESETS = {
     fast:     { time: 0.8, skill: 20, threads: 0, hash: 256,  syzygy: true },
     balanced: { time: 1.5, skill: 20, threads: 0, hash: 256,  syzygy: true },
-    supergm:  { time: 2.5, skill: 20, threads: 0, hash: 512,  syzygy: true },
-    ultra:    { time: 4.0, skill: 20, threads: 0, hash: 1024, syzygy: true }
+    supergm:  { time: 1.8, skill: 20, threads: 0, hash: 512,  syzygy: true },
+    ultra:    { time: 3.5, skill: 20, threads: 0, hash: 1024, syzygy: true }
   };
 
   strengthPresetEl.addEventListener('change', function(){
@@ -259,6 +269,8 @@
     if (typeof cfg.stockfish_threads === 'number') threadsEl.value = cfg.stockfish_threads;
     if (typeof cfg.stockfish_hash === 'number') hashEl.value = cfg.stockfish_hash;
     if (typeof cfg.use_syzygy_tb === 'boolean') syzygyEl.checked = cfg.use_syzygy_tb;
+    if (typeof cfg.use_masters_book === 'boolean') useMastersBookEl.checked = cfg.use_masters_book;
+    if (typeof cfg.enable_ponder === 'boolean') enablePonderEl.checked = cfg.enable_ponder;
     if (typeof cfg.auto_analyze === 'boolean') autoAnalyzeEl.checked = cfg.auto_analyze;
     if (typeof cfg.only_my_turn === 'boolean') onlyMyTurnEl.checked = cfg.only_my_turn;
     if (typeof cfg.auto_start_white === 'boolean') autoStartWhiteEl.checked = cfg.auto_start_white;
@@ -304,11 +316,13 @@
       ai_base_url: urlEl.value.trim(),
       ai_model: modelEl.value.trim(),
       stockfish_path: sfPathEl.value.trim(),
-      stockfish_time_limit: parseFloat(sfTimeEl.value) || 1.5,
+      stockfish_time_limit: parseFloat(sfTimeEl.value) || 1.8,
       stockfish_skill_level: skillVal,
       stockfish_threads: isNaN(parsedThreads) ? 0 : Math.max(0, Math.min(32, parsedThreads)),
-      stockfish_hash: isNaN(parsedHash) ? 256 : Math.max(16, Math.min(2048, parsedHash)),
+      stockfish_hash: isNaN(parsedHash) ? 512 : Math.max(16, Math.min(2048, parsedHash)),
       use_syzygy_tb: !!syzygyEl.checked,
+      use_masters_book: !!useMastersBookEl.checked,
+      enable_ponder: !!enablePonderEl.checked,
       auto_analyze: !!autoAnalyzeEl.checked,
       only_my_turn: !!onlyMyTurnEl.checked,
       auto_start_white: !!autoStartWhiteEl.checked,

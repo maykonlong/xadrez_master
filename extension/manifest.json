@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Chess Pro Assistant",
-  "version": "2.2.0",
-  "description": "Análise nível Super-GM com Stockfish multi-core, Tablebase Syzygy 7 peças, aberturas ECO, MultiPV, WDL e servidor remoto.",
+  "version": "3.0.0",
+  "description": "Análise Super-GM v3.0: setas instantâneas, IA assíncrona, Pondering, Tablebase Syzygy 7p, Mestres FIDE, PV visual e servidor remoto.",
   "permissions": ["storage"],
   "host_permissions": [
     "http://127.0.0.1:8000/*",

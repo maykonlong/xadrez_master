@@ -534,3 +534,120 @@ def query_syzygy_tablebase(board: chess.Board, timeout: float = 1.5) -> Optional
         "dtz": data.get("dtz"),
         "moves": top_moves,
     }
+
+
+# ---------------------------------------------------------------------------
+# Lichess Masters Opening Explorer (2200+ FIDE games) with LRU cache
+# ---------------------------------------------------------------------------
+_MASTERS_CACHE: Dict[str, Optional[Dict[str, Any]]] = {}
+
+
+def query_masters_opening(board: chess.Board, timeout: float = 0.75) -> Optional[Dict[str, Any]]:
+    """
+    Query Lichess Masters Database (2200+ FIDE) for exact ECO variant name & GM win stats.
+    Only queried during opening positions (piece count >= 24). Instant fallback to local book.
+    """
+    local = detect_opening(board)
+    piece_count = len(board.piece_map())
+    if piece_count < 24:
+        return local
+
+    cache_key = board.board_fen() + (" w" if board.turn == chess.WHITE else " b")
+    if cache_key in _MASTERS_CACHE:
+        cached = _MASTERS_CACHE[cache_key]
+        return cached or local
+
+    fen_q = urllib.parse.quote(board.fen(), safe="")
+    url = f"https://explorer.lichess.ovh/masters?fen={fen_q}&topGames=0&moves=3"
+    req = urllib.request.Request(url, headers={"User-Agent": "ChessProAssistant/3.0"})
+
+    result: Optional[Dict[str, Any]] = None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                w = int(data.get("white", 0))
+                d = int(data.get("draws", 0))
+                b = int(data.get("black", 0))
+                total = w + d + b
+                op = data.get("opening") or {}
+                eco = op.get("eco") or (local["eco"] if local else "")
+                name = op.get("name") or (local["name"] if local else "")
+                if total >= 5 and name:
+                    w_pct = round((w / total) * 100)
+                    d_pct = round((d / total) * 100)
+                    b_pct = max(0, 100 - w_pct - d_pct)
+                    result = {
+                        "eco": eco,
+                        "name": name,
+                        "plan": (local["plan"] if local else f"Estatística Mestres FIDE ({total} partidas): Brancas {w_pct}% · Empate {d_pct}% · Pretas {b_pct}%."),
+                        "masters_games": total,
+                        "masters_stats": f"B {w_pct}% · E {d_pct}% · P {b_pct}% ({total} GM)",
+                    }
+    except Exception:
+        result = None
+
+    if len(_MASTERS_CACHE) > 200:
+        _MASTERS_CACHE.clear()
+    _MASTERS_CACHE[cache_key] = result
+    return result or local
+
+
+# ---------------------------------------------------------------------------
+# Opponent Mistake / Blunder Detection (?? / ?)
+# ---------------------------------------------------------------------------
+def detect_opponent_mistake(
+    prev_eval_cp_white: Optional[int],
+    curr_eval_cp_white: Optional[int],
+    turn: chess.Color,
+) -> Optional[Dict[str, str]]:
+    """
+    Compare previous White-POV eval against current White-POV eval from the
+    perspective of the side now to move. A sudden jump >= 110cp in our favor
+    indicates the opponent just made a mistake (?) or blunder (??).
+    """
+    if prev_eval_cp_white is None or curr_eval_cp_white is None:
+        return None
+
+    sign = 1 if turn == chess.WHITE else -1
+    prev_mine = prev_eval_cp_white * sign
+    curr_mine = curr_eval_cp_white * sign
+    gain = curr_mine - prev_mine
+
+    if gain < 110:
+        return None
+
+    swing_str = f"+{min(gain, 9900) / 100.0:.1f}" if gain < 5000 else "Mate!"
+    if gain >= 200:
+        return {
+            "severity": "blunder",
+            "symbol": "??",
+            "swing": swing_str,
+            "message": f"Erro grave do adversário (?? · {swing_str}) — puna agora!",
+        }
+    return {
+        "severity": "mistake",
+        "symbol": "?",
+        "swing": swing_str,
+        "message": f"Erro do adversário (? · {swing_str}) — aproveite a vantagem!",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Adaptive Search Time Allocation
+# ---------------------------------------------------------------------------
+def compute_adaptive_time(board: chess.Board, base_time: float) -> float:
+    """
+    Smart time allocation:
+      - Forced 1-move position: 0.08s (instant!)
+      - Tactically critical position (in check or >=3 legal captures): +30% depth bonus
+      - Standard position: base_time
+    """
+    legal_count = board.legal_moves.count()
+    if legal_count <= 1:
+        return 0.08
+    capture_count = sum(1 for mv in board.legal_moves if board.is_capture(mv))
+    if board.is_check() or capture_count >= 3:
+        return round(min(base_time * 1.3, base_time + 0.9), 2)
+    return base_time
+

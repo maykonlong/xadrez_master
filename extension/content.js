@@ -1,8 +1,10 @@
 /**
- * Chess Pro Assistant v2.2 - Smart Turn & Super-GM Content Script (Chess.com + Lichess)
- * - Smart turn engine: detects White start, opponent movement (via piece-diff + clock + highlight),
- *   auto-analyzes on player's turn, clears stale arrows on opponent's turn, never drops fast moves.
- * - Keeps manual Analyze (Alt+X), GM mode toggle, Auto/Manual toggle, and live config.html sync.
+ * Chess Pro Assistant v3.0 - Super-GM Pro Content Script (Chess.com + Lichess)
+ * - Instant arrows (/best-move) + Async AI Coach enrichment (/explain)
+ * - Smart turn engine: White auto-start, opponent move-diff, En Passant & permanent castling loss
+ * - Background Pondering (/ponder) while opponent thinks (<10ms cache hits)
+ * - Opponent blunder/mistake detector (?? / ?), numbered PV sequence arrows on hover
+ * - Draggable card with saved position + SPA Watchdog (auto-reconnects between games without F5)
  */
 (function () {
   'use strict';
@@ -16,6 +18,7 @@
     autoAnalyze: true,
     onlyMyTurn: true,
     autoStartWhite: true,
+    enablePonder: true,
     deepMode: false,
     showTop3Arrows: true,
     showThreatArrow: true,
@@ -26,14 +29,29 @@
   var PIECE_LETTER = { pawn: 'p', knight: 'n', bishop: 'b', rook: 'r', queen: 'q', king: 'k' };
   var FILES = 'abcdefgh';
 
-  // Smart board state tracking across moves
+  // Game & board tracking state
   var lastStableRows = null;
   var lastStablePlacement = '';
   var lastKnownTurn = 'w';
+  var lastEpSquare = '-';
+  var castlingLost = { K: false, Q: false, k: false, q: false };
+  var lastEvalCp = null;
   var lastAnalysis = null;
   var lastPos = null;
+  var lastPonderedFen = '';
 
-  // ---------- Settings sync (chrome.storage.sync + config.html live sync) ----------
+  function resetGameState() {
+    lastStableRows = null;
+    lastStablePlacement = '';
+    lastKnownTurn = 'w';
+    lastEpSquare = '-';
+    castlingLost = { K: false, Q: false, k: false, q: false };
+    lastEvalCp = null;
+    lastFenSent = '';
+    lastPonderedFen = '';
+  }
+
+  // ---------- Settings sync ----------
   function normalizeUrl(raw) {
     var u = String(raw || '').trim().replace(/\/+$/, '');
     return u || DEFAULT_API;
@@ -56,6 +74,7 @@
     settings.autoAnalyze = ux.auto_analyze !== false;
     settings.onlyMyTurn = ux.only_my_turn !== false;
     settings.autoStartWhite = ux.auto_start_white !== false;
+    settings.enablePonder = ux.enable_ponder !== false;
     settings.showTop3Arrows = ux.show_top3_arrows !== false;
     settings.showThreatArrow = ux.show_threat_arrow !== false;
     settings.deepMode = !!ux.deep_mode_default;
@@ -66,6 +85,7 @@
         autoAnalyze: settings.autoAnalyze,
         onlyMyTurn: settings.onlyMyTurn,
         autoStartWhite: settings.autoStartWhite,
+        enablePonder: settings.enablePonder,
         showTop3Arrows: settings.showTop3Arrows,
         showThreatArrow: settings.showThreatArrow,
         deepMode: settings.deepMode,
@@ -87,6 +107,7 @@
           autoAnalyze: true,
           onlyMyTurn: true,
           autoStartWhite: true,
+          enablePonder: true,
           deepMode: false,
           showTop3Arrows: true,
           showThreatArrow: true,
@@ -98,6 +119,7 @@
           settings.autoAnalyze = items.autoAnalyze !== false;
           settings.onlyMyTurn = items.onlyMyTurn !== false;
           settings.autoStartWhite = items.autoStartWhite !== false;
+          settings.enablePonder = items.enablePonder !== false;
           settings.deepMode = !!items.deepMode;
           settings.showTop3Arrows = items.showTop3Arrows !== false;
           settings.showThreatArrow = items.showThreatArrow !== false;
@@ -113,6 +135,7 @@
         if (changes.autoAnalyze) settings.autoAnalyze = changes.autoAnalyze.newValue !== false;
         if (changes.onlyMyTurn) settings.onlyMyTurn = changes.onlyMyTurn.newValue !== false;
         if (changes.autoStartWhite) settings.autoStartWhite = changes.autoStartWhite.newValue !== false;
+        if (changes.enablePonder) settings.enablePonder = changes.enablePonder.newValue !== false;
         if (changes.deepMode) settings.deepMode = !!changes.deepMode.newValue;
         if (changes.showTop3Arrows) settings.showTop3Arrows = changes.showTop3Arrows.newValue !== false;
         if (changes.showThreatArrow) settings.showThreatArrow = changes.showThreatArrow.newValue !== false;
@@ -127,7 +150,7 @@
     }
   }
 
-  // ---------- API transport (via MV3 background worker, fallback to fetch) ----------
+  // ---------- API transport ----------
   function apiRequest(path, method, body, cb) {
     var url = settings.serverUrl + path;
     var headers = {};
@@ -139,10 +162,10 @@
         { type: 'CHESS_PRO_API', url: url, method: method || 'GET', headers: headers, body: body },
         function (res) {
           if (chrome.runtime.lastError || !res) {
-            cb({ ok: false, status: 0, error: 'Falha interna da extensão.' });
+            if (cb) cb({ ok: false, status: 0, error: 'Falha interna da extensão.' });
             return;
           }
-          cb(res);
+          if (cb) cb(res);
         }
       );
       return;
@@ -154,14 +177,14 @@
       body: body ? JSON.stringify(body) : undefined
     })
       .then(function (r) {
-        return r.json().then(function (d) { cb({ ok: r.ok, status: r.status, data: d }); });
+        return r.json().then(function (d) { if (cb) cb({ ok: r.ok, status: r.status, data: d }); });
       })
       .catch(function (err) {
-        cb({ ok: false, status: 0, error: err && err.message ? err.message : 'Servidor offline' });
+        if (cb) cb({ ok: false, status: 0, error: err && err.message ? err.message : 'Servidor offline' });
       });
   }
 
-  // ---------- Board & Smart Turn Helpers ----------
+  // ---------- Board, En Passant, Castling & Smart Turn Helpers ----------
   function boardArray() {
     var rows = [];
     for (var r = 0; r < 8; r++) rows.push(['', '', '', '', '', '', '', '']);
@@ -189,16 +212,21 @@
     return parts.join('/');
   }
 
+  function updateCastlingLoss(rows) {
+    if (rows[0][4] !== 'K') { castlingLost.K = true; castlingLost.Q = true; }
+    if (rows[0][7] !== 'R') castlingLost.K = true;
+    if (rows[0][0] !== 'R') castlingLost.Q = true;
+    if (rows[7][4] !== 'k') { castlingLost.k = true; castlingLost.q = true; }
+    if (rows[7][7] !== 'r') castlingLost.k = true;
+    if (rows[7][0] !== 'r') castlingLost.q = true;
+  }
+
   function inferCastlingRights(rows) {
     var rights = '';
-    if (rows[0][4] === 'K') {
-      if (rows[0][7] === 'R') rights += 'K';
-      if (rows[0][0] === 'R') rights += 'Q';
-    }
-    if (rows[7][4] === 'k') {
-      if (rows[7][7] === 'r') rights += 'k';
-      if (rows[7][0] === 'r') rights += 'q';
-    }
+    if (!castlingLost.K && rows[0][4] === 'K' && rows[0][7] === 'R') rights += 'K';
+    if (!castlingLost.Q && rows[0][4] === 'K' && rows[0][0] === 'R') rights += 'Q';
+    if (!castlingLost.k && rows[7][4] === 'k' && rows[7][7] === 'r') rights += 'k';
+    if (!castlingLost.q && rows[7][4] === 'k' && rows[7][0] === 'r') rights += 'q';
     return rights || '-';
   }
 
@@ -228,15 +256,12 @@
     return c === 'w' ? 'b' : 'w';
   }
 
-  /**
-   * Detect which side just moved by diffing previous 8x8 board vs current 8x8 board.
-   * Works reliably even without clocks (bots, untimed games, puzzles, analysis boards).
-   */
-  function inferTurnFromDiff(prevRows, currRows) {
-    if (!prevRows) return null;
+  function inspectDiff(prevRows, currRows) {
+    if (!prevRows) return { turn: null, ep: '-' };
     var whiteAppeared = 0;
     var blackAppeared = 0;
     var totalChanged = 0;
+    var epSquare = '-';
 
     for (var r = 0; r < 8; r++) {
       for (var f = 0; f < 8; f++) {
@@ -251,33 +276,68 @@
       }
     }
 
-    // Ignore completely unrelated board resets (>4 squares changed) or identical boards
-    if (totalChanged === 0 || totalChanged > 4) return null;
-    if (whiteAppeared > 0 && blackAppeared === 0) return 'b'; // White just moved -> Black's turn
-    if (blackAppeared > 0 && whiteAppeared === 0) return 'w'; // Black just moved -> White's turn
-    return null;
+    if (totalChanged === 0 || totalChanged > 4) return { turn: null, ep: '-' };
+
+    // Detect exact En Passant square on double pawn push
+    if (totalChanged === 2) {
+      for (var f2 = 0; f2 < 8; f2++) {
+        if (prevRows[1][f2] === 'P' && currRows[1][f2] === '' && currRows[3][f2] === 'P' && prevRows[3][f2] === '') {
+          epSquare = FILES[f2] + '3';
+          break;
+        }
+        if (prevRows[6][f2] === 'p' && currRows[6][f2] === '' && currRows[4][f2] === 'p' && prevRows[4][f2] === '') {
+          epSquare = FILES[f2] + '6';
+          break;
+        }
+      }
+    }
+
+    var turn = null;
+    if (whiteAppeared > 0 && blackAppeared === 0) turn = 'b';
+    else if (blackAppeared > 0 && whiteAppeared === 0) turn = 'w';
+    return { turn: turn, ep: epSquare };
   }
 
   function resolveSmartTurn(placement, rows, myColor, clockTurn, highlightTurn) {
-    // 1. Initial position is ALWAYS White's turn (even before clocks start)
     if (placement === INITIAL_PLACEMENT) {
+      castlingLost = { K: false, Q: false, k: false, q: false };
+      lastEvalCp = null;
+      lastEpSquare = '-';
       lastStableRows = cloneRows(rows);
       lastStablePlacement = placement;
       lastKnownTurn = 'w';
-      return { turn: 'w', moved: false };
+      return { turn: 'w', moved: false, ep: '-' };
     }
 
     var boardChanged = placement !== lastStablePlacement;
-    var diffTurn = boardChanged ? inferTurnFromDiff(lastStableRows, rows) : null;
+    var diff = boardChanged ? inspectDiff(lastStableRows, rows) : { turn: null, ep: lastEpSquare };
 
-    var resolved = clockTurn || diffTurn || highlightTurn || (boardChanged ? otherColor(lastKnownTurn) : lastKnownTurn) || myColor;
+    // If completely unrelated jump (e.g. new mid-game loaded), reset castling loss tracking
+    if (boardChanged && diff.turn === null && lastStableRows !== null) {
+      var diffs = 0;
+      for (var r = 0; r < 8; r++) {
+        for (var f = 0; f < 8; f++) {
+          if (lastStableRows[r][f] !== rows[r][f]) diffs++;
+        }
+      }
+      if (diffs > 4) {
+        castlingLost = { K: false, Q: false, k: false, q: false };
+        lastEvalCp = null;
+      }
+    }
+
+    updateCastlingLoss(rows);
+
+    var resolved = clockTurn || diff.turn || highlightTurn || (boardChanged ? otherColor(lastKnownTurn) : lastKnownTurn) || myColor;
+    var ep = boardChanged ? diff.ep : lastEpSquare;
 
     if (boardChanged) {
       lastStableRows = cloneRows(rows);
       lastStablePlacement = placement;
+      lastEpSquare = ep;
     }
     lastKnownTurn = resolved;
-    return { turn: resolved, moved: boardChanged };
+    return { turn: resolved, moved: boardChanged, ep: ep };
   }
 
   // ---------- Chess.com Parser ----------
@@ -312,7 +372,7 @@
     var smart = resolveSmartTurn(placement, rows, myColor, signals.clockTurn, signals.highlightTurn);
 
     return {
-      fen: fenFromPlacement(placement, rows, smart.turn),
+      fen: fenFromPlacement(placement, rows, smart.turn, null, smart.ep),
       placement: placement,
       flipped: flipped,
       myColor: myColor,
@@ -395,7 +455,7 @@
     var smart = resolveSmartTurn(placement, rows, myColor, signals.clockTurn, signals.highlightTurn);
 
     return {
-      fen: fenFromPlacement(placement, rows, smart.turn),
+      fen: fenFromPlacement(placement, rows, smart.turn, null, smart.ep),
       placement: placement,
       flipped: flipped,
       myColor: myColor,
@@ -445,13 +505,15 @@
     return document.querySelector('.board, .chess-board, #board, [data-board-id], wc-chess-board');
   }
 
-  // ---------- Multi-Arrow SVG Overlay ----------
+  // ---------- Multi-Arrow & Numbered PV Sequence SVG Overlay ----------
   var ARROW_STYLES = [
-    { id: 'c1', color: 'rgba(129, 182, 76, 0.90)', width: 1.75 },
+    { id: 'c1', color: 'rgba(129, 182, 76, 0.92)', width: 1.75 },
     { id: 'c2', color: 'rgba(56, 189, 248, 0.58)', width: 1.35 },
     { id: 'c3', color: 'rgba(251, 191, 36, 0.45)', width: 1.15 }
   ];
   var THREAT_STYLE = { id: 'threat', color: 'rgba(239, 68, 68, 0.78)', width: 1.35, dashed: true };
+  var PV_MINE_STYLE = { id: 'pv-me', color: 'rgba(129, 182, 76, 0.90)', width: 1.45 };
+  var PV_OPP_STYLE = { id: 'pv-opp', color: 'rgba(249, 115, 22, 0.85)', width: 1.35, dashed: true };
 
   function sqToXY(square, flipped) {
     var file = FILES.indexOf(square[0]);
@@ -477,7 +539,23 @@
     defs.appendChild(marker);
   }
 
-  function appendArrowLine(svg, ns, fromSq, toSq, flipped, style, opacity) {
+  function createArrowSvg(board) {
+    if (getComputedStyle(board).position === 'static') board.style.position = 'relative';
+    var ns = 'http://www.w3.org/2000/svg';
+    var svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('id', 'chess-pro-arrow-layer');
+    svg.setAttribute('viewBox', '0 0 100 100');
+    svg.setAttribute('preserveAspectRatio', 'none');
+    var defs = document.createElementNS(ns, 'defs');
+    ARROW_STYLES.forEach(function (st) { addMarker(defs, ns, st.id, st.color); });
+    addMarker(defs, ns, THREAT_STYLE.id, THREAT_STYLE.color);
+    addMarker(defs, ns, PV_MINE_STYLE.id, PV_MINE_STYLE.color);
+    addMarker(defs, ns, PV_OPP_STYLE.id, PV_OPP_STYLE.color);
+    svg.appendChild(defs);
+    return { svg: svg, ns: ns };
+  }
+
+  function appendArrowLine(svg, ns, fromSq, toSq, flipped, style, opacity, badgeNumber) {
     var a = sqToXY(fromSq, flipped);
     var b = sqToXY(toSq, flipped);
     var dx = b.x - a.x;
@@ -498,6 +576,30 @@
     if (style.dashed) line.setAttribute('stroke-dasharray', '2.5 1.8');
     if (typeof opacity === 'number') line.setAttribute('opacity', String(opacity));
     svg.appendChild(line);
+
+    if (badgeNumber) {
+      var mx = (a.x + b.x) / 2;
+      var my = (a.y + b.y) / 2;
+      var circle = document.createElementNS(ns, 'circle');
+      circle.setAttribute('cx', mx);
+      circle.setAttribute('cy', my);
+      circle.setAttribute('r', '2.6');
+      circle.setAttribute('fill', '#18181b');
+      circle.setAttribute('stroke', style.color);
+      circle.setAttribute('stroke-width', '0.7');
+      svg.appendChild(circle);
+
+      var txt = document.createElementNS(ns, 'text');
+      txt.setAttribute('x', mx);
+      txt.setAttribute('y', my + 0.95);
+      txt.setAttribute('text-anchor', 'middle');
+      txt.setAttribute('font-size', '3.0');
+      txt.setAttribute('font-weight', '700');
+      txt.setAttribute('fill', '#fafafa');
+      txt.setAttribute('font-family', 'sans-serif');
+      txt.textContent = String(badgeNumber);
+      svg.appendChild(txt);
+    }
   }
 
   function drawArrows(candidates, threat, flipped, highlightUci) {
@@ -508,21 +610,11 @@
     var visibleList = settings.showTop3Arrows ? list.slice(0, 3) : list.slice(0, 1);
     if (!visibleList.length && !(settings.showThreatArrow && threat)) return;
 
-    if (getComputedStyle(board).position === 'static') board.style.position = 'relative';
-    var ns = 'http://www.w3.org/2000/svg';
-    var svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('id', 'chess-pro-arrow-layer');
-    svg.setAttribute('viewBox', '0 0 100 100');
-    svg.setAttribute('preserveAspectRatio', 'none');
-
-    var defs = document.createElementNS(ns, 'defs');
-    ARROW_STYLES.forEach(function (st) { addMarker(defs, ns, st.id, st.color); });
-    addMarker(defs, ns, THREAT_STYLE.id, THREAT_STYLE.color);
-    svg.appendChild(defs);
+    var created = createArrowSvg(board);
 
     if (settings.showThreatArrow && threat && threat.from && threat.to) {
       var threatOp = highlightUci ? (highlightUci === 'THREAT' ? 1.0 : 0.15) : 0.85;
-      appendArrowLine(svg, ns, threat.from, threat.to, flipped, THREAT_STYLE, threatOp);
+      appendArrowLine(created.svg, created.ns, threat.from, threat.to, flipped, THREAT_STYLE, threatOp);
     }
 
     for (var i = visibleList.length - 1; i >= 0; i--) {
@@ -530,10 +622,25 @@
       if (!c || !c.from || !c.to || c.from === 'N/A') continue;
       var st = ARROW_STYLES[i] || ARROW_STYLES[2];
       var op = highlightUci ? (highlightUci === c.uci ? 1.0 : 0.18) : 1.0;
-      appendArrowLine(svg, ns, c.from, c.to, flipped, st, op);
+      appendArrowLine(created.svg, created.ns, c.from, c.to, flipped, st, op);
     }
 
-    board.appendChild(svg);
+    board.appendChild(created.svg);
+  }
+
+  function drawPvSequence(pvUci, flipped) {
+    removeArrow();
+    var board = boardElement();
+    if (!board || !Array.isArray(pvUci) || !pvUci.length) return;
+    var created = createArrowSvg(board);
+    var slice = pvUci.slice(0, 4);
+    for (var i = 0; i < slice.length; i++) {
+      var uci = slice[i];
+      if (!uci || uci.length < 4) continue;
+      var st = (i % 2 === 0) ? PV_MINE_STYLE : PV_OPP_STYLE;
+      appendArrowLine(created.svg, created.ns, uci.slice(0, 2), uci.slice(2, 4), flipped, st, 0.95, i + 1);
+    }
+    board.appendChild(created.svg);
   }
 
   function removeArrow() {
@@ -541,7 +648,7 @@
     if (old && old.parentNode) old.parentNode.removeChild(old);
   }
 
-  // ---------- Professional Overlay Card (safe DOM builders) ----------
+  // ---------- Draggable Overlay Card ----------
   var cardEl = null;
   var statusDotEl = null;
   var depthBadgeEl = null;
@@ -549,6 +656,7 @@
   var autoBtnEl = null;
   var gmBtnEl = null;
   var contextBarEl = null;
+  var mistakeEl = null;
   var evalBarWhiteEl = null;
   var wdlWrapEl = null;
   var moveBoxEl = null;
@@ -576,6 +684,71 @@
     }
   }
 
+  function applySavedCardPosition(wrap) {
+    if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) return;
+    chrome.storage.local.get({ cardPos: null }, function (res) {
+      if (!res || !res.cardPos) return;
+      var p = res.cardPos;
+      if (typeof p.left === 'number' && typeof p.top === 'number') {
+        var maxLeft = Math.max(10, window.innerWidth - 380);
+        var maxTop = Math.max(10, window.innerHeight - 80);
+        wrap.style.left = Math.min(Math.max(8, p.left), maxLeft) + 'px';
+        wrap.style.top = Math.min(Math.max(8, p.top), maxTop) + 'px';
+        wrap.style.right = 'auto';
+        wrap.style.bottom = 'auto';
+      }
+    });
+  }
+
+  function enableDrag(wrap, handle) {
+    var dragging = false;
+    var offsetX = 0;
+    var offsetY = 0;
+
+    handle.addEventListener('mousedown', function (e) {
+      if (e.target && e.target.tagName === 'BUTTON') return;
+      dragging = true;
+      var rect = wrap.getBoundingClientRect();
+      offsetX = e.clientX - rect.left;
+      offsetY = e.clientY - rect.top;
+      wrap.style.right = 'auto';
+      wrap.style.bottom = 'auto';
+      wrap.style.left = rect.left + 'px';
+      wrap.style.top = rect.top + 'px';
+      e.preventDefault();
+    });
+
+    window.addEventListener('mousemove', function (e) {
+      if (!dragging) return;
+      var maxLeft = Math.max(8, window.innerWidth - wrap.offsetWidth - 8);
+      var maxTop = Math.max(8, window.innerHeight - 48);
+      var left = Math.min(Math.max(8, e.clientX - offsetX), maxLeft);
+      var top = Math.min(Math.max(8, e.clientY - offsetY), maxTop);
+      wrap.style.left = left + 'px';
+      wrap.style.top = top + 'px';
+    });
+
+    window.addEventListener('mouseup', function () {
+      if (!dragging) return;
+      dragging = false;
+      var rect = wrap.getBoundingClientRect();
+      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+        chrome.storage.local.set({ cardPos: { left: Math.round(rect.left), top: Math.round(rect.top) } });
+      }
+    });
+
+    handle.addEventListener('dblclick', function (e) {
+      if (e.target && e.target.tagName === 'BUTTON') return;
+      wrap.style.left = '';
+      wrap.style.top = '';
+      wrap.style.right = '20px';
+      wrap.style.bottom = '20px';
+      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+        chrome.storage.local.remove('cardPos');
+      }
+    });
+  }
+
   function el(tag, className, text) {
     var node = document.createElement(tag);
     if (className) node.className = className;
@@ -590,6 +763,7 @@
 
     var header = el('div');
     header.id = 'chess-pro-header';
+    header.title = 'Arraste para mover · Duplo clique para centralizar';
     var title = el('div');
     title.id = 'chess-pro-title';
     title.appendChild(document.createTextNode('♟ Chess Pro'));
@@ -626,6 +800,10 @@
     contextBarEl.style.display = 'none';
     content.appendChild(contextBarEl);
 
+    mistakeEl = el('div', 'chess-pro-mistake');
+    mistakeEl.style.display = 'none';
+    content.appendChild(mistakeEl);
+
     var evalBarTrack = el('div', 'chess-pro-evalbar-track');
     evalBarWhiteEl = el('div', 'chess-pro-evalbar-white');
     evalBarWhiteEl.style.width = '50%';
@@ -649,6 +827,15 @@
 
     pvBoxEl = el('div', 'chess-pro-pv');
     pvBoxEl.style.display = 'none';
+    pvBoxEl.title = 'Passe o mouse para visualizar a sequência numerada no tabuleiro';
+    pvBoxEl.addEventListener('mouseenter', function () {
+      if (lastAnalysis && lastPos && Array.isArray(lastAnalysis.pv_uci) && lastAnalysis.pv_uci.length) {
+        drawPvSequence(lastAnalysis.pv_uci, lastPos.flipped);
+      }
+    });
+    pvBoxEl.addEventListener('mouseleave', function () {
+      if (lastAnalysis && lastPos) drawArrows(lastAnalysis.candidates, lastAnalysis.threat, lastPos.flipped, null);
+    });
     content.appendChild(pvBoxEl);
 
     threatEl = el('div', 'chess-pro-threat');
@@ -680,6 +867,9 @@
     wrap.appendChild(content);
     document.body.appendChild(wrap);
     cardEl = wrap;
+
+    enableDrag(wrap, header);
+    applySavedCardPosition(wrap);
 
     autoBtnEl.addEventListener('click', function () {
       saveLocalSettings({ autoAnalyze: !settings.autoAnalyze });
@@ -719,6 +909,7 @@
     pvBoxEl.style.display = 'none';
     candsEl.style.display = 'none';
     threatEl.style.display = 'none';
+    mistakeEl.style.display = 'none';
     if (contextBarEl) {
       contextBarEl.textContent = '';
       if (pillLabel) {
@@ -752,10 +943,50 @@
     }
   }
 
-  function renderAnalysis(d, pos) {
+  function requestAsyncAiCoach(d, pos, seq) {
+    if (!d.ai_available) return;
+    var top = (d.candidates && d.candidates[0]) || null;
+    if (!top) return;
+
+    var candsSummary = (d.candidates || []).map(function (c) {
+      return '#' + c.rank + ' ' + c.pt_san + ' (' + c.eval + ')';
+    }).join(', ');
+
+    apiRequest(
+      '/explain',
+      'POST',
+      {
+        fen: pos.fen,
+        pt_san: top.pt_san,
+        from_sq: top.from,
+        to_sq: top.to,
+        eval_str: d.eval || 'N/A',
+        phase: d.phase || 'Meio-jogo',
+        opening_name: d.opening && d.opening.name ? ((d.opening.eco ? d.opening.eco + ' ' : '') + d.opening.name) : '',
+        motifs: d.motifs || [],
+        pv_pt: d.pv_pt || [],
+        candidates_summary: candsSummary,
+        threat_san: d.threat && d.threat.pt_san ? d.threat.pt_san : '',
+        tb_summary: d.tb_summary || '',
+        mistake_msg: d.opponent_mistake && d.opponent_mistake.message ? d.opponent_mistake.message : ''
+      },
+      function (res) {
+        if (seq !== requestSeq) return;
+        if (res && res.ok && res.data && res.data.coach) {
+          coachEl.style.display = '';
+          coachEl.textContent = res.data.coach;
+        }
+      }
+    );
+  }
+
+  function renderAnalysis(d, pos, seq) {
     ensureCard();
     lastAnalysis = d;
     lastPos = pos;
+    if (typeof d.eval_cp === 'number') {
+      lastEvalCp = d.eval_cp;
+    }
 
     if (d.eval && d.eval !== 'N/A') {
       evalBadgeEl.style.display = '';
@@ -804,16 +1035,13 @@
 
     if (contextBarEl) {
       contextBarEl.textContent = '';
-      var hasCtx = false;
       var turnPillText = pos.turn === pos.myColor
         ? ('Sua vez (' + (pos.myColor === 'w' ? 'Brancas' : 'Pretas') + ')')
         : ('Vez das ' + (pos.turn === 'w' ? 'Brancas' : 'Pretas'));
       contextBarEl.appendChild(el('span', pos.turn === pos.myColor ? 'chess-pro-ctx-pill myturn' : 'chess-pro-ctx-pill phase', turnPillText));
-      hasCtx = true;
 
-      if (d.phase) {
-        contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill phase', d.phase));
-      }
+      if (d.phase) contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill phase', d.phase));
+      if (d.ponder_hit) contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill ponder', '⚡ Instantâneo'));
       if (d.tablebase) {
         contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill tb', 'Tablebase 7p (Perfeito)'));
       } else if (d.opening && d.opening.name) {
@@ -823,7 +1051,15 @@
       if (d.deep_mode && !d.tablebase) {
         contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill gm', 'Super-GM'));
       }
-      contextBarEl.style.display = hasCtx ? '' : 'none';
+      contextBarEl.style.display = '';
+    }
+
+    if (d.opponent_mistake && d.opponent_mistake.message) {
+      mistakeEl.style.display = '';
+      mistakeEl.className = 'chess-pro-mistake ' + (d.opponent_mistake.severity || 'mistake');
+      mistakeEl.textContent = '🔥 ' + d.opponent_mistake.message;
+    } else {
+      mistakeEl.style.display = 'none';
     }
 
     renderFormattedMove(moveBoxEl, d.display || 'Sem sugestão no momento.');
@@ -849,7 +1085,7 @@
     if (Array.isArray(d.pv_pt) && d.pv_pt.length) {
       pvBoxEl.style.display = '';
       pvBoxEl.textContent = '';
-      pvBoxEl.appendChild(el('span', 'chess-pro-pv-label', 'Linha: '));
+      pvBoxEl.appendChild(el('span', 'chess-pro-pv-label', 'Linha (passe o mouse): '));
       pvBoxEl.appendChild(document.createTextNode(d.pv_pt.join(' → ')));
     } else {
       pvBoxEl.style.display = 'none';
@@ -890,7 +1126,9 @@
       candsEl.style.display = 'none';
     }
 
+    // Draw arrows IMMEDIATELY, then enrich Coach via AI in background!
     drawArrows(d.candidates, d.threat, pos.flipped, null);
+    requestAsyncAiCoach(d, pos, seq);
   }
 
   function checkHealth(onDone) {
@@ -909,11 +1147,28 @@
     });
   }
 
-  // ---------- Smart Analysis Loop (Zero-Drop Request Queue) ----------
+  // ---------- Smart Analysis Loop + Background Pondering ----------
   var analyzing = false;
   var pendingRecheck = false;
   var requestSeq = 0;
   var lastFenSent = '';
+
+  function triggerPonder(pos) {
+    if (!settings.enablePonder || !pos || !pos.fen) return;
+    if (pos.fen === lastPonderedFen) return;
+    lastPonderedFen = pos.fen;
+    apiRequest(
+      '/ponder',
+      'POST',
+      {
+        fen: pos.fen,
+        multipv: settings.deepMode ? 1 : (settings.showTop3Arrows ? 3 : 1),
+        include_threat: settings.showThreatArrow,
+        deep_mode: settings.deepMode
+      },
+      null
+    );
+  }
 
   function analyze(force) {
     ensureCard();
@@ -923,7 +1178,6 @@
       return;
     }
 
-    // Automatic mode smart gates (manual force=true ALWAYS bypasses these!)
     if (!force) {
       if (!settings.autoAnalyze) {
         if (pos.moved) {
@@ -946,15 +1200,17 @@
         lastFenSent = '';
         var waitMsg = isInitial
           ? 'Você está de Pretas — aguardando o 1º lance das Brancas...'
-          : 'Aguardando jogada do adversário...';
+          : (settings.enablePonder
+            ? 'Aguardando jogada do adversário (pré-calculando sua resposta)...'
+            : 'Aguardando jogada do adversário...');
         setWaitingState(waitMsg, 'Vez do adversário');
+        if (!isInitial) triggerPonder(pos);
         return;
       }
 
       if (pos.fen === lastFenSent) return;
     }
 
-    // If a search is already in progress, queue an immediate recheck instead of dropping the move!
     if (analyzing) {
       pendingRecheck = true;
       return;
@@ -980,17 +1236,17 @@
         site: site,
         multipv: settings.deepMode ? 1 : (settings.showTop3Arrows ? 3 : 1),
         include_threat: settings.showThreatArrow,
-        deep_mode: settings.deepMode
+        deep_mode: settings.deepMode,
+        prev_eval_cp: lastEvalCp
       },
       function (res) {
         analyzing = false;
 
-        // If a newer move arrived while Stockfish was computing, discard stale result and analyze immediately
         if (mySeq !== requestSeq || pendingRecheck) {
           var latest = parsePosition();
           if (latest && latest.fen !== pos.fen) {
             pendingRecheck = false;
-            setTimeout(function () { analyze(false); }, 60);
+            setTimeout(function () { analyze(false); }, 40);
             return;
           }
           pendingRecheck = false;
@@ -1011,7 +1267,7 @@
         setOnline(true);
         var d = res.data;
         if (d && d.from && d.to && d.from !== 'N/A') {
-          renderAnalysis(d, pos);
+          renderAnalysis(d, pos, mySeq);
         } else {
           setSimpleMessage((d && d.display ? d.display.replace(/\*\*/g, '') : 'Sem sugestão no momento.'));
           removeArrow();
@@ -1020,26 +1276,43 @@
     );
   }
 
+  // Faster adaptive debounce (140ms)
   var debounceTimer = null;
   function scheduleAnalyze() {
     clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(function () { analyze(false); }, 320);
+    debounceTimer = setTimeout(function () { analyze(false); }, 140);
   }
 
-  function initObserver() {
-    var target = boardElement();
-    if (!target) { setTimeout(initObserver, 1500); return; }
-    ensureCard();
-    var observer = new MutationObserver(function () { scheduleAnalyze(); });
-    observer.observe(target, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
+  // ---------- SPA Watchdog (auto-reconnect when Chess.com / Lichess replaces board DOM) ----------
+  var observedBoardEl = null;
+  var activeObserver = null;
 
-    // Sync config.html preferences first, then trigger initial smart check (e.g., White opening!)
+  function attachObserver(target) {
+    if (activeObserver) {
+      try { activeObserver.disconnect(); } catch (_e) {}
+    }
+    observedBoardEl = target;
+    resetGameState();
+    ensureCard();
+    activeObserver = new MutationObserver(function () { scheduleAnalyze(); });
+    activeObserver.observe(target, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
     checkHealth(function () {
       analyze(false);
     });
   }
 
-  // Re-sync config.html changes automatically when switching back to this tab
+  function startWatchdog() {
+    var target = boardElement();
+    if (target) attachObserver(target);
+
+    setInterval(function () {
+      var current = boardElement();
+      if (current && (!observedBoardEl || !document.contains(observedBoardEl) || current !== observedBoardEl)) {
+        attachObserver(current);
+      }
+    }, 2000);
+  }
+
   window.addEventListener('focus', function () {
     checkHealth(function () {
       if (settings.autoAnalyze) scheduleAnalyze();
@@ -1055,7 +1328,7 @@
 
   function boot() {
     loadSettings(function () {
-      initObserver();
+      startWatchdog();
     });
   }
 
@@ -1069,6 +1342,7 @@
     analyze: analyze,
     parsePosition: parsePosition,
     drawArrows: drawArrows,
+    drawPvSequence: drawPvSequence,
     removeArrow: removeArrow
   };
 })();

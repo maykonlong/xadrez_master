@@ -35,6 +35,12 @@
   background: #1f1f23;
   border-bottom: 1px solid #27272a;
   flex-shrink: 0;
+  cursor: grab;
+  user-select: none;
+}
+
+#chess-pro-header:active {
+  cursor: grabbing;
 }
 
 #chess-pro-title {
@@ -186,6 +192,28 @@
   background: rgba(59, 130, 246, 0.12);
 }
 
+.chess-pro-ctx-pill.ponder {
+  color: #67e8f9;
+  border-color: rgba(6, 182, 212, 0.45);
+  background: rgba(6, 182, 212, 0.14);
+}
+
+.chess-pro-mistake {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #fde68a;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+}
+
+.chess-pro-mistake.blunder {
+  background: rgba(234, 88, 12, 0.22);
+  color: #fed7aa;
+  border-color: rgba(249, 115, 22, 0.55);
+}
+
 .chess-pro-ctx-pill.tb,
 .chess-pro-ctx-pill.gm {
   color: #fcd34d;
@@ -334,6 +362,14 @@
   border-radius: 7px;
   border: 1px solid #2c2c32;
   word-break: break-word;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.chess-pro-pv:hover {
+  border-color: #81b64c;
+  background: #24262b;
+  color: #e4e4e7;
 }
 
 .chess-pro-pv-label {

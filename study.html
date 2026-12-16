@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Chess Pro Assistant — Tabuleiro Local de Estudos</title>
+<style>
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body {
+    font-family:'Segoe UI',system-ui,sans-serif;
+    background:#141417;
+    color:#e4e4e7;
+    min-height:100vh;
+    padding:20px;
+  }
+  .topbar {
+    max-width:980px;
+    margin:0 auto 16px;
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    flex-wrap:wrap;
+    gap:10px;
+  }
+  .topbar h1 { font-size:1.35rem; color:#fafafa; }
+  .topbar a {
+    color:#a7d97b;
+    text-decoration:none;
+    font-size:.9rem;
+    padding:7px 12px;
+    background:#202024;
+    border:1px solid #32323a;
+    border-radius:8px;
+  }
+  .topbar a:hover { background:#2a2a30; }
+  .layout {
+    max-width:980px;
+    margin:0 auto;
+    display:grid;
+    grid-template-columns:minmax(320px, 500px) 1fr;
+    gap:20px;
+    align-items:start;
+  }
+  @media (max-width: 820px) {
+    .layout { grid-template-columns:1fr; }
+  }
+  .board-wrap {
+    position:relative;
+    width:100%;
+    aspect-ratio:1/1;
+    border-radius:10px;
+    overflow:hidden;
+    border:2px solid #2e2e36;
+    box-shadow:0 14px 40px rgba(0,0,0,0.55);
+    user-select:none;
+  }
+  .board {
+    display:grid;
+    grid-template-columns:repeat(8, 1fr);
+    grid-template-rows:repeat(8, 1fr);
+    width:100%;
+    height:100%;
+  }
+  .sq {
+    position:relative;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    font-size:clamp(26px, 4.4vw, 44px);
+    cursor:pointer;
+    line-height:1;
+  }
+  .sq.light { background:#ebecd0; color:#18181b; }
+  .sq.dark  { background:#739552; color:#18181b; }
+  .sq.selected { box-shadow:inset 0 0 0 4px #f59e0b; }
+  .sq.last-move { background:rgba(245, 246, 130, 0.85) !important; }
+  .sq .coord {
+    position:absolute;
+    font-size:10px;
+    font-weight:700;
+    opacity:.65;
+    pointer-events:none;
+  }
+  .sq .coord-r { top:2px; left:3px; }
+  .sq .coord-f { bottom:2px; right:3px; }
+  .piece-w { color:#ffffff; text-shadow:0 1px 3px rgba(0,0,0,0.85), 0 0 1px #000; }
+  .piece-b { color:#141417; text-shadow:0 1px 1px rgba(255,255,255,0.28); }
+  #arrowSvg {
+    position:absolute;
+    inset:0;
+    width:100%;
+    height:100%;
+    pointer-events:none;
+  }
+  .panel {
+    background:#1b1b20;
+    border:1px solid #2b2b33;
+    border-radius:12px;
+    padding:16px;
+    display:flex;
+    flex-direction:column;
+    gap:12px;
+  }
+  .controls { display:flex; flex-wrap:wrap; gap:8px; }
+  button {
+    padding:9px 12px;
+    border-radius:8px;
+    border:1px solid #3f3f46;
+    background:#27272a;
+    color:#fafafa;
+    font-size:.86rem;
+    font-weight:600;
+    cursor:pointer;
+  }
+  button:hover { background:#3f3f46; }
+  button.primary { background:#81b64c; border-color:#81b64c; color:#141417; }
+  button.primary:hover { background:#93c85c; }
+  button:disabled { opacity:.55; cursor:default; }
+  .fen-row { display:flex; gap:8px; }
+  .fen-row input {
+    flex:1;
+    padding:9px 10px;
+    background:#141417;
+    border:1px solid #3f3f46;
+    border-radius:8px;
+    color:#fafafa;
+    font-size:.82rem;
+    font-family:Consolas, monospace;
+  }
+  .eval-track { height:8px; border-radius:999px; background:#3f3f46; overflow:hidden; }
+  .eval-white { height:100%; background:#fafafa; width:50%; transition:width .3s ease; }
+  .wdl-bar { display:flex; height:6px; border-radius:999px; overflow:hidden; background:#27272a; }
+  .wdl-w { background:#81b64c; }
+  .wdl-d { background:#71717a; }
+  .wdl-l { background:#ef4444; }
+  .wdl-labels { display:flex; justify-content:space-between; font-size:.78rem; color:#a1a1aa; font-family:monospace; }
+  .pills { display:flex; flex-wrap:wrap; gap:6px; }
+  .pill {
+    font-size:.76rem; font-weight:600; padding:3px 8px; border-radius:999px;
+    background:#26262c; color:#d4d4d8; border:1px solid #383842;
+  }
+  .pill.open { color:#93c5fd; border-color:rgba(59,130,246,.4); background:rgba(59,130,246,.12); }
+  .pill.gold { color:#fcd34d; border-color:rgba(245,158,11,.45); background:rgba(245,158,11,.15); }
+  .pill.green { color:#bef264; border-color:rgba(129,182,76,.4); background:rgba(129,182,76,.14); }
+  .move-box {
+    background:#222228; border:1px solid #32323c; border-radius:9px;
+    padding:11px 13px; font-size:1rem; color:#fafafa;
+  }
+  .move-box strong { color:#81b64c; }
+  .coach { font-size:.88rem; color:#d4d4d8; line-height:1.5; }
+  .pv-box {
+    font-family:Consolas, monospace; font-size:.82rem; color:#a1a1aa;
+    background:#141417; padding:8px 10px; border-radius:8px; border:1px solid #2b2b33;
+    cursor:pointer;
+  }
+  .pv-box:hover { border-color:#81b64c; color:#fafafa; }
+  .threat-box {
+    font-size:.84rem; color:#fecaca; background:rgba(239,68,68,.12);
+    border:1px solid rgba(239,68,68,.35); padding:8px 10px; border-radius:8px;
+    display:none; cursor:pointer;
+  }
+  .cands { display:flex; flex-direction:column; gap:5px; }
+  .cand {
+    display:flex; justify-content:space-between; align-items:center;
+    padding:7px 10px; border-radius:8px; background:#222228;
+    border:1px solid #30303a; font-size:.86rem; cursor:pointer;
+  }
+  .cand:hover { background:#2a2a33; border-color:#52525b; }
+  .hint { font-size:.78rem; color:#71717a; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <h1>♟ Chess Pro v3.0 — Tabuleiro Local de Estudos</h1>
+    <a href="/">← Voltar às Configurações</a>
+  </div>
+
+  <div class="layout">
+    <div>
+      <div class="board-wrap" id="boardWrap">
+        <div class="board" id="board"></div>
+        <svg id="arrowSvg" viewBox="0 0 100 100" preserveAspectRatio="none"></svg>
+      </div>
+      <div class="controls" style="margin-top:10px;">
+        <button id="btnAnalyze" class="primary" type="button">Analisar possibilidades</button>
+        <button id="btnFlip" type="button">Inverter lado</button>
+        <button id="btnTurn" type="button">Vez: Brancas</button>
+        <button id="btnUndo" type="button">Desfazer</button>
+        <button id="btnReset" type="button">Início</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="fen-row">
+        <input id="fenInput" type="text" placeholder="Cole uma FEN aqui...">
+        <button id="btnLoadFen" type="button">Carregar</button>
+      </div>
+      <div class="pills" id="ctxPills"></div>
+      <div class="eval-track"><div class="eval-white" id="evalWhite"></div></div>
+      <div id="wdlSection" style="display:none">
+        <div class="wdl-bar">
+          <div class="wdl-w" id="wdlW"></div>
+          <div class="wdl-d" id="wdlD"></div>
+          <div class="wdl-l" id="wdlL"></div>
+        </div>
+        <div class="wdl-labels"><span id="wdlWTxt"></span><span id="wdlDTxt"></span><span id="wdlLTxt"></span></div>
+      </div>
+      <div class="move-box" id="moveBox">Mova uma peça ou clique em <b>Analisar possibilidades</b>.</div>
+      <div class="pills" id="motifPills"></div>
+      <div class="coach" id="coachBox"></div>
+      <div class="pv-box" id="pvBox" style="display:none" title="Passe o mouse para ver a sequência numerada no tabuleiro"></div>
+      <div class="threat-box" id="threatBox"></div>
+      <div class="cands" id="candsBox"></div>
+      <div class="hint">Clique numa peça e depois na casa de destino para mover. Passe o mouse sobre os candidatos ou sobre a Linha principal para visualizar no tabuleiro.</div>
+    </div>
+  </div>
+
+<script>
+(function(){
+  'use strict';
+  var UNICODE = { K:'♔', Q:'♕', R:'♖', B:'♗', N:'♘', P:'♙', k:'♚', q:'♛', r:'♜', b:'♝', n:'♞', p:'♟' };
+  var FILES = 'abcdefgh';
+  var INITIAL_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+
+  var rows = [];
+  var turn = 'w';
+  var flipped = false;
+  var selected = null;
+  var lastMove = null;
+  var historyStack = [];
+  var lastAnalysis = null;
+
+  var boardEl = document.getElementById('board');
+  var svgEl = document.getElementById('arrowSvg');
+  var fenInput = document.getElementById('fenInput');
+  var btnAnalyze = document.getElementById('btnAnalyze');
+  var btnTurn = document.getElementById('btnTurn');
+  var ctxPills = document.getElementById('ctxPills');
+  var evalWhite = document.getElementById('evalWhite');
+  var wdlSection = document.getElementById('wdlSection');
+  var moveBox = document.getElementById('moveBox');
+  var motifPills = document.getElementById('motifPills');
+  var coachBox = document.getElementById('coachBox');
+  var pvBox = document.getElementById('pvBox');
+  var threatBox = document.getElementById('threatBox');
+  var candsBox = document.getElementById('candsBox');
+
+  function parseFenToState(fen) {
+    var parts = String(fen || '').trim().split(/\s+/);
+    var ranks = (parts[0] || '').split('/');
+    if (ranks.length !== 8) return false;
+    var nextRows = [];
+    for (var r = 0; r < 8; r++) nextRows.push(['','','','','','','','']);
+    for (var i = 0; i < 8; i++) {
+      var rankIdx = 7 - i;
+      var f = 0;
+      for (var c = 0; c < ranks[i].length; c++) {
+        var ch = ranks[i][c];
+        if (ch >= '1' && ch <= '8') { f += parseInt(ch, 10); }
+        else if (UNICODE[ch]) { nextRows[rankIdx][f++] = ch; }
+      }
+    }
+    rows = nextRows;
+    turn = parts[1] === 'b' ? 'b' : 'w';
+    updateTurnBtn();
+    return true;
+  }
+
+  function stateToFen() {
+    var out = [];
+    for (var r = 7; r >= 0; r--) {
+      var line = '', empty = 0;
+      for (var f = 0; f < 8; f++) {
+        var p = rows[r][f];
+        if (!p) { empty++; continue; }
+        if (empty) { line += empty; empty = 0; }
+        line += p;
+      }
+      if (empty) line += empty;
+      out.push(line);
+    }
+    var castle = '';
+    if (rows[0][4] === 'K') { if (rows[0][7] === 'R') castle += 'K'; if (rows[0][0] === 'R') castle += 'Q'; }
+    if (rows[7][4] === 'k') { if (rows[7][7] === 'r') castle += 'k'; if (rows[7][0] === 'r') castle += 'q'; }
+    return out.join('/') + ' ' + turn + ' ' + (castle || '-') + ' - 0 1';
+  }
+
+  function updateTurnBtn() {
+    btnTurn.textContent = 'Vez: ' + (turn === 'w' ? 'Brancas' : 'Pretas');
+  }
+
+  function renderBoard() {
+    boardEl.textContent = '';
+    fenInput.value = stateToFen();
+    for (var row = 0; row < 8; row++) {
+      for (var col = 0; col < 8; col++) {
+        var f = flipped ? 7 - col : col;
+        var r = flipped ? row : 7 - row;
+        var sqName = FILES[f] + (r + 1);
+        var div = document.createElement('div');
+        div.className = 'sq ' + ((r + f) % 2 === 1 ? 'light' : 'dark');
+        if (selected && selected.r === r && selected.f === f) div.classList.add('selected');
+        if (lastMove && (lastMove.from === sqName || lastMove.to === sqName)) div.classList.add('last-move');
+
+        if (col === 0) {
+          var cr = document.createElement('span');
+          cr.className = 'coord coord-r';
+          cr.textContent = String(r + 1);
+          div.appendChild(cr);
+        }
+        if (row === 7) {
+          var cf = document.createElement('span');
+          cf.className = 'coord coord-f';
+          cf.textContent = FILES[f];
+          div.appendChild(cf);
+        }
+
+        var p = rows[r][f];
+        if (p) {
+          var sp = document.createElement('span');
+          sp.className = p === p.toUpperCase() ? 'piece-w' : 'piece-b';
+          sp.textContent = UNICODE[p];
+          div.appendChild(sp);
+        }
+
+        (function(rr, ff, name){
+          div.addEventListener('click', function(){ onSquareClick(rr, ff, name); });
+        })(r, f, sqName);
+        boardEl.appendChild(div);
+      }
+    }
+  }
+
+  function onSquareClick(r, f, sqName) {
+    if (!selected) {
+      if (rows[r][f]) {
+        selected = { r: r, f: f, name: sqName };
+        renderBoard();
+      }
+      return;
+    }
+    if (selected.r === r && selected.f === f) {
+      selected = null;
+      renderBoard();
+      return;
+    }
+    historyStack.push(stateToFen());
+    var piece = rows[selected.r][selected.f];
+    rows[selected.r][selected.f] = '';
+    if (piece === 'P' && r === 7) piece = 'Q';
+    if (piece === 'p' && r === 0) piece = 'q';
+    // Simple castling rook sync
+    if (piece === 'K' && selected.name === 'e1' && sqName === 'g1') { rows[0][7] = ''; rows[0][5] = 'R'; }
+    if (piece === 'K' && selected.name === 'e1' && sqName === 'c1') { rows[0][0] = ''; rows[0][3] = 'R'; }
+    if (piece === 'k' && selected.name === 'e8' && sqName === 'g8') { rows[7][7] = ''; rows[7][5] = 'r'; }
+    if (piece === 'k' && selected.name === 'e8' && sqName === 'c8') { rows[7][0] = ''; rows[7][3] = 'r'; }
+    rows[r][f] = piece;
+    lastMove = { from: selected.name, to: sqName };
+    selected = null;
+    turn = turn === 'w' ? 'b' : 'w';
+    updateTurnBtn();
+    clearArrows();
+    renderBoard();
+  }
+
+  function sqToXY(sq) {
+    var f = FILES.indexOf(sq[0]);
+    var r = parseInt(sq[1], 10) - 1;
+    var col = flipped ? 7 - f : f;
+    var row = flipped ? r : 7 - r;
+    return { x: (col + 0.5) * 12.5, y: (row + 0.5) * 12.5 };
+  }
+
+  function clearArrows() { svgEl.textContent = ''; }
+
+  function drawArrowList(items) {
+    clearArrows();
+    if (!items || !items.length) return;
+    var ns = 'http://www.w3.org/2000/svg';
+    var defs = document.createElementNS(ns, 'defs');
+    items.forEach(function(it, idx){
+      var m = document.createElementNS(ns, 'marker');
+      m.setAttribute('id', 'ah-' + idx);
+      m.setAttribute('viewBox', '0 0 10 10');
+      m.setAttribute('refX', '8'); m.setAttribute('refY', '5');
+      m.setAttribute('markerWidth', '3.1'); m.setAttribute('markerHeight', '3.1');
+      m.setAttribute('orient', 'auto-start-reverse');
+      var p = document.createElementNS(ns, 'path');
+      p.setAttribute('d', 'M 0 0 L 10 5 L 0 10 z');
+      p.setAttribute('fill', it.color);
+      m.appendChild(p);
+      defs.appendChild(m);
+    });
+    svgEl.appendChild(defs);
+
+    items.forEach(function(it, idx){
+      var a = sqToXY(it.from), b = sqToXY(it.to);
+      var dx = b.x - a.x, dy = b.y - a.y, len = Math.sqrt(dx*dx + dy*dy) || 1;
+      var line = document.createElementNS(ns, 'line');
+      line.setAttribute('x1', a.x); line.setAttribute('y1', a.y);
+      line.setAttribute('x2', b.x - (dx/len)*3.8); line.setAttribute('y2', b.y - (dy/len)*3.8);
+      line.setAttribute('stroke', it.color);
+      line.setAttribute('stroke-width', String(it.width || 1.5));
+      line.setAttribute('stroke-linecap', 'round');
+      line.setAttribute('marker-end', 'url(#ah-' + idx + ')');
+      if (it.dashed) line.setAttribute('stroke-dasharray', '2.5 1.8');
+      if (it.opacity) line.setAttribute('opacity', String(it.opacity));
+      svgEl.appendChild(line);
+
+      if (it.num) {
+        var mx = (a.x + b.x)/2, my = (a.y + b.y)/2;
+        var c = document.createElementNS(ns, 'circle');
+        c.setAttribute('cx', mx); c.setAttribute('cy', my); c.setAttribute('r', '2.6');
+        c.setAttribute('fill', '#18181b'); c.setAttribute('stroke', it.color); c.setAttribute('stroke-width', '0.7');
+        svgEl.appendChild(c);
+        var t = document.createElementNS(ns, 'text');
+        t.setAttribute('x', mx); t.setAttribute('y', my + 0.95);
+        t.setAttribute('text-anchor', 'middle'); t.setAttribute('font-size', '3');
+        t.setAttribute('font-weight', '700'); t.setAttribute('fill', '#fff');
+        t.textContent = String(it.num);
+        svgEl.appendChild(t);
+      }
+    });
+  }
+
+  function drawCandidates(d, hlUci) {
+    var colors = ['rgba(129,182,76,0.92)', 'rgba(56,189,248,0.62)', 'rgba(251,191,36,0.48)'];
+    var items = [];
+    if (d.threat && d.threat.from) {
+      items.push({ from: d.threat.from, to: d.threat.to, color: 'rgba(239,68,68,0.8)', width: 1.35, dashed: true, opacity: hlUci ? (hlUci === 'THREAT' ? 1 : 0.15) : 0.85 });
+    }
+    var cands = (d.candidates || []).slice(0, 3);
+    for (var i = cands.length - 1; i >= 0; i--) {
+      var c = cands[i];
+      items.push({ from: c.from, to: c.to, color: colors[i] || colors[2], width: i === 0 ? 1.75 : 1.3, opacity: hlUci ? (hlUci === c.uci ? 1 : 0.18) : 1 });
+    }
+    drawArrowList(items);
+  }
+
+  function renderResult(d) {
+    lastAnalysis = d;
+    ctxPills.textContent = '';
+    function addPill(cls, txt) {
+      var sp = document.createElement('span'); sp.className = 'pill ' + cls; sp.textContent = txt; ctxPills.appendChild(sp);
+    }
+    if (d.eval && d.eval !== 'N/A') addPill('green', 'Eval ' + d.eval);
+    if (d.depth) addPill('', 'Prof. d' + d.depth);
+    if (d.phase) addPill('', d.phase);
+    if (d.tablebase) addPill('gold', 'Tablebase 7p (Perfeito)');
+    else if (d.opening && d.opening.name) addPill('open', (d.opening.eco ? d.opening.eco + ' · ' : '') + d.opening.name);
+
+    evalWhite.style.width = (typeof d.eval_bar === 'number' ? d.eval_bar : 50) + '%';
+
+    if (d.wdl && typeof d.wdl.win === 'number') {
+      wdlSection.style.display = '';
+      document.getElementById('wdlW').style.width = d.wdl.win + '%';
+      document.getElementById('wdlD').style.width = d.wdl.draw + '%';
+      document.getElementById('wdlL').style.width = d.wdl.loss + '%';
+      document.getElementById('wdlWTxt').textContent = 'Vitória ' + Math.round(d.wdl.win) + '%';
+      document.getElementById('wdlDTxt').textContent = 'Empate ' + Math.round(d.wdl.draw) + '%';
+      document.getElementById('wdlLTxt').textContent = 'Derrota ' + Math.round(d.wdl.loss) + '%';
+    } else {
+      wdlSection.style.display = 'none';
+    }
+
+    moveBox.textContent = (d.display || '').replace(/\*\*/g, '');
+    motifPills.textContent = '';
+    (d.motifs || []).forEach(function(m){
+      var sp = document.createElement('span');
+      sp.className = 'pill ' + (m === 'Lance único' || m === 'Sacrifício tático' ? 'gold' : 'green');
+      sp.textContent = m;
+      motifPills.appendChild(sp);
+    });
+    coachBox.textContent = d.coach || '';
+
+    if (d.pv_pt && d.pv_pt.length) {
+      pvBox.style.display = '';
+      pvBox.textContent = 'Linha principal (passe o mouse): ' + d.pv_pt.join(' → ');
+    } else {
+      pvBox.style.display = 'none';
+    }
+
+    if (d.threat && d.threat.description) {
+      threatBox.style.display = 'block';
+      threatBox.textContent = '⚠ ' + d.threat.description.replace(/\*\*/g, '');
+    } else {
+      threatBox.style.display = 'none';
+    }
+
+    candsBox.textContent = '';
+    (d.candidates || []).forEach(function(c){
+      var row = document.createElement('div');
+      row.className = 'cand';
+      var l = document.createElement('span');
+      l.textContent = '#' + c.rank + ' ' + c.pt_san + ' (' + c.from + ' → ' + c.to + ')';
+      var r = document.createElement('span');
+      r.style.fontFamily = 'monospace';
+      r.textContent = c.eval + (c.eval_diff ? '  ' + c.eval_diff : '');
+      row.appendChild(l); row.appendChild(r);
+      row.addEventListener('mouseenter', function(){ drawCandidates(d, c.uci); });
+      row.addEventListener('mouseleave', function(){ drawCandidates(d, null); });
+      candsBox.appendChild(row);
+    });
+
+    drawCandidates(d, null);
+  }
+
+  pvBox.addEventListener('mouseenter', function(){
+    if (!lastAnalysis || !lastAnalysis.pv_uci) return;
+    var items = lastAnalysis.pv_uci.slice(0, 4).map(function(u, i){
+      return { from: u.slice(0,2), to: u.slice(2,4), color: i % 2 === 0 ? 'rgba(129,182,76,0.92)' : 'rgba(249,115,22,0.88)', dashed: i % 2 === 1, width: 1.45, num: i + 1 };
+    });
+    drawArrowList(items);
+  });
+  pvBox.addEventListener('mouseleave', function(){ if (lastAnalysis) drawCandidates(lastAnalysis, null); });
+  threatBox.addEventListener('mouseenter', function(){ if (lastAnalysis) drawCandidates(lastAnalysis, 'THREAT'); });
+  threatBox.addEventListener('mouseleave', function(){ if (lastAnalysis) drawCandidates(lastAnalysis, null); });
+
+  btnAnalyze.addEventListener('click', function(){
+    var fen = stateToFen();
+    btnAnalyze.disabled = true;
+    btnAnalyze.textContent = 'Analisando...';
+    moveBox.textContent = 'Calculando com Stockfish Super-GM...';
+    fetch('/best-move', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fen: fen, site: 'study', multipv: 3, include_threat: true })
+    }).then(function(r){ return r.json(); }).then(function(d){
+      renderResult(d);
+      if (d.ai_available && d.candidates && d.candidates[0]) {
+        var top = d.candidates[0];
+        fetch('/explain', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fen: fen, pt_san: top.pt_san, from_sq: top.from, to_sq: top.to,
+            eval_str: d.eval || 'N/A', phase: d.phase || 'Meio-jogo',
+            opening_name: d.opening ? d.opening.name : '',
+            motifs: d.motifs || [], pv_pt: d.pv_pt || [],
+            threat_san: d.threat ? d.threat.pt_san : '', tb_summary: d.tb_summary || ''
+          })
+        }).then(function(r2){ return r2.json(); }).then(function(ex){
+          if (ex && ex.coach) coachBox.textContent = ex.coach;
+        }).catch(function(){});
+      }
+    }).catch(function(){
+      moveBox.textContent = 'Erro ao conectar no servidor.';
+    }).then(function(){
+      btnAnalyze.disabled = false;
+      btnAnalyze.textContent = 'Analisar possibilidades';
+    });
+  });
+
+  document.getElementById('btnFlip').addEventListener('click', function(){
+    flipped = !flipped;
+    renderBoard();
+    if (lastAnalysis) drawCandidates(lastAnalysis, null);
+  });
+  btnTurn.addEventListener('click', function(){
+    turn = turn === 'w' ? 'b' : 'w';
+    updateTurnBtn();
+    fenInput.value = stateToFen();
+  });
+  document.getElementById('btnUndo').addEventListener('click', function(){
+    if (!historyStack.length) return;
+    parseFenToState(historyStack.pop());
+    lastMove = null; selected = null; clearArrows(); renderBoard();
+  });
+  document.getElementById('btnReset').addEventListener('click', function(){
+    historyStack = []; lastMove = null; selected = null;
+    parseFenToState(INITIAL_FEN); clearArrows(); renderBoard();
+  });
+  document.getElementById('btnLoadFen').addEventListener('click', function(){
+    if (parseFenToState(fenInput.value)) {
+      historyStack = []; lastMove = null; selected = null; clearArrows(); renderBoard();
+    }
+  });
+
+  parseFenToState(INITIAL_FEN);
+  renderBoard();
+})();
+</script>
+</body>
+</html>
