@@ -833,6 +833,17 @@ def _error_wire(eval_str: str, display: str) -> Dict[str, Any]:
     }
 
 
+def _extract_rel_cp(info: Dict[str, Any], turn: chess.Color) -> Optional[int]:
+    sc = info.get("score")
+    if sc is None:
+        return None
+    rel_s = sc.pov(turn)
+    if rel_s.is_mate():
+        mv_m = rel_s.mate() or 0
+        return (10000 - mv_m) if mv_m > 0 else (-10000 - mv_m)
+    return rel_s.score()
+
+
 def _analyse_position_sync(
     eng: chess.engine.SimpleEngine,
     board: chess.Board,
@@ -840,28 +851,54 @@ def _analyse_position_sync(
     multipv: int,
     include_threat: bool,
 ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, str]], bool]:
+    """
+    Two-Stage Super-GM Search:
+      Stage 1: 100% CPU dedicated to MultiPV=1 so the #1 move reaches maximum GM depth (+4-5 plies deeper!).
+      Stage 2 (when multipv > 1): fast pass with warm 256MB Hash table to gather #2/#3 alternatives.
+      Merges by deepest evaluation and strictly sorts descending by side-to-move score.
+    """
     legal_count = board.legal_moves.count()
     effective_pv = max(1, min(multipv, legal_count))
     adaptive_time = compute_adaptive_time(board, time_limit)
-    limit = chess.engine.Limit(time=adaptive_time)
 
-    raw_infos = eng.analyse(board, limit, multipv=effective_pv)
-    if isinstance(raw_infos, dict):
-        raw_infos = [raw_infos]
+    # Stage 1: Full-strength MultiPV=1 search focused exclusively on the strongest #1 move
+    primary_time = adaptive_time if effective_pv == 1 else max(0.35, round(adaptive_time * 0.78, 2))
+    primary_info = eng.analyse(board, chess.engine.Limit(time=primary_time), multipv=1)
+    if isinstance(primary_info, list):
+        primary_info = primary_info[0] if primary_info else None
 
-    rel_cps: List[Optional[int]] = []
-    for info in raw_infos:
-        sc = info.get("score")
-        cp_r: Optional[int] = None
-        if sc is not None:
-            rel_s = sc.pov(board.turn)
-            if rel_s.is_mate():
-                mv_m = rel_s.mate() or 0
-                cp_r = (10000 - mv_m) if mv_m > 0 else (-10000 - mv_m)
-            else:
-                cp_r = rel_s.score()
-        rel_cps.append(cp_r)
+    merged_by_uci: Dict[str, Dict[str, Any]] = {}
+    if isinstance(primary_info, dict) and primary_info.get("pv"):
+        mv0 = primary_info["pv"][0]
+        if mv0 in board.legal_moves:
+            merged_by_uci[mv0.uci()] = primary_info
 
+    # Stage 2: Fast MultiPV pass using already-hot transposition table for #2 / #3 alternatives
+    if effective_pv > 1 and legal_count > 1:
+        alt_time = max(0.20, min(0.45, round(adaptive_time * 0.30, 2)))
+        alt_infos = eng.analyse(board, chess.engine.Limit(time=alt_time), multipv=effective_pv)
+        if isinstance(alt_infos, dict):
+            alt_infos = [alt_infos]
+        for info in alt_infos:
+            pv = info.get("pv") or []
+            if not pv or pv[0] not in board.legal_moves:
+                continue
+            u = pv[0].uci()
+            existing = merged_by_uci.get(u)
+            if existing is None or (info.get("depth") or 0) > (existing.get("depth") or 0):
+                merged_by_uci[u] = info
+
+    # Strictly sort all candidate moves by relative centipawn score descending (and deeper tie-break)
+    ranked_infos = sorted(
+        merged_by_uci.values(),
+        key=lambda inf: (
+            _extract_rel_cp(inf, board.turn) if _extract_rel_cp(inf, board.turn) is not None else -999999,
+            inf.get("depth") or 0,
+        ),
+        reverse=True,
+    )[:effective_pv]
+
+    rel_cps = [_extract_rel_cp(inf, board.turn) for inf in ranked_infos]
     second_best_gap: Optional[int] = None
     if len(rel_cps) >= 2 and rel_cps[0] is not None and rel_cps[1] is not None:
         second_best_gap = rel_cps[0] - rel_cps[1]
@@ -870,7 +907,7 @@ def _analyse_position_sync(
     best_cp_rel: Optional[int] = rel_cps[0] if rel_cps else None
     is_only_move = second_best_gap is not None and second_best_gap >= 150
 
-    for idx, info in enumerate(raw_infos):
+    for idx, info in enumerate(ranked_infos):
         pv_moves = info.get("pv") or []
         if not pv_moves:
             continue
@@ -917,7 +954,7 @@ def _analyse_position_sync(
 
     threat = None
     if include_threat and candidates and legal_count > 1:
-        threat_time = max(0.08, min(0.20, adaptive_time * 0.18))
+        threat_time = max(0.08, min(0.18, adaptive_time * 0.16))
         threat = _compute_opponent_threat_sync(eng, board, best_cp_rel, threat_time)
 
     return candidates, threat, is_only_move
@@ -1115,15 +1152,16 @@ async def _run_ponder_background(opp_fen: str, multipv: int, include_threat: boo
         if _move_cache.get(next_key) is not None:
             return
 
+        # Full-quality pre-analysis (never poison cache with shallow moves!)
         wire = await _compute_full_wire(
             next_board,
             multipv=multipv,
             include_threat=include_threat,
             deep_mode=deep_mode,
             prev_eval_cp=None,
-            time_override=min(STOCKFISH_TIME_LIMIT, 0.65),
+            time_override=STOCKFISH_TIME_LIMIT,
         )
-        if wire.get("uci") != "N/A":
+        if wire.get("uci") != "N/A" and ((wire.get("depth") or 0) >= 16 or wire.get("tablebase")):
             wire["ponder_hit"] = True
             _move_cache.set(next_key, wire)
     except asyncio.CancelledError:

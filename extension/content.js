@@ -328,7 +328,11 @@
 
     updateCastlingLoss(rows);
 
-    var resolved = clockTurn || diff.turn || highlightTurn || (boardChanged ? otherColor(lastKnownTurn) : lastKnownTurn) || myColor;
+    // When a piece physically moved on the board, trust physical piece-diff & last-move highlight
+    // BEFORE clock CSS class (clocks on Chess.com/Lichess can lag 50-150ms behind the board!)
+    var resolved = boardChanged
+      ? (diff.turn || highlightTurn || clockTurn || otherColor(lastKnownTurn) || myColor)
+      : (highlightTurn || clockTurn || lastKnownTurn || myColor);
     var ep = boardChanged ? diff.ep : lastEpSquare;
 
     if (boardChanged) {
@@ -345,10 +349,13 @@
     var board = document.querySelector('.board, .chess-board, #board, [data-board-id], wc-chess-board');
     if (!board) return null;
     var flipped = board.classList.contains('flipped') ||
+      board.hasAttribute('flipped') ||
       !!document.querySelector('div.board.flipped, .board-view.board.flipped, wc-chess-board.flipped');
     var rows = boardArray();
     var pieceCount = 0;
     board.querySelectorAll('.piece').forEach(function (el) {
+      if (el.classList.contains('dragging') || el.classList.contains('promotion-piece')) return;
+      if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return;
       var classes = parseClasses(el);
       var piece = null;
       var sqName = null;
@@ -417,6 +424,25 @@
   }
 
   // ---------- Lichess Parser ----------
+  function extractTranslatePx(el) {
+    var styleAttr = el.getAttribute('style') || '';
+    var m = styleAttr.match(/translate(?:3d)?\(\s*(-?[\d.]+)(?:px)?(?:\s*,\s*(-?[\d.]+)(?:px)?)?/i);
+    if (m) {
+      return { x: parseFloat(m[1]) || 0, y: m[2] !== undefined ? (parseFloat(m[2]) || 0) : 0 };
+    }
+    try {
+      var tf = getComputedStyle(el).transform || '';
+      var m2 = tf.match(/^matrix\(\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*(-?[\d.]+),\s*(-?[\d.]+)\s*\)$/);
+      if (m2) return { x: parseFloat(m2[1]) || 0, y: parseFloat(m2[2]) || 0 };
+      var m3 = tf.match(/^matrix3d\((.+)\)$/);
+      if (m3) {
+        var nums = m3[1].split(',');
+        if (nums.length >= 14) return { x: parseFloat(nums[12]) || 0, y: parseFloat(nums[13]) || 0 };
+      }
+    } catch (_e) {}
+    return null;
+  }
+
   function parseLichess() {
     var wrap = document.querySelector('.cg-wrap');
     var board = document.querySelector('cg-board');
@@ -429,16 +455,16 @@
     var pieceCount = 0;
 
     board.querySelectorAll('piece').forEach(function (el) {
-      if (el.classList.contains('ghost')) return;
+      if (el.classList.contains('ghost') || el.classList.contains('dragging')) return;
       var classes = parseClasses(el);
       var color = classes.indexOf('white') >= 0 ? 'w' : (classes.indexOf('black') >= 0 ? 'b' : null);
       var type = null;
       Object.keys(PIECE_LETTER).forEach(function (k) { if (classes.indexOf(k) >= 0) type = k; });
       if (!color || !type) return;
-      var m = (el.getAttribute('style') || '').match(/translate\((-?[\d.]+)px,\s*(-?[\d.]+)px\)/);
-      if (!m) return;
-      var col = Math.round(parseFloat(m[1]) / cell);
-      var row = Math.round(parseFloat(m[2]) / cell);
+      var xy = extractTranslatePx(el);
+      if (!xy) return;
+      var col = Math.round(xy.x / cell);
+      var row = Math.round(xy.y / cell);
       var file = flipped ? 7 - col : col;
       var rank = flipped ? row : 7 - row;
       if (file < 0 || file > 7 || rank < 0 || rank > 7) return;
@@ -477,10 +503,10 @@
     var lastMoves = board.querySelectorAll('square.last-move');
     if (lastMoves.length && cell > 0) {
       for (var i = 0; i < lastMoves.length; i++) {
-        var m = (lastMoves[i].getAttribute('style') || '').match(/translate\((-?[\d.]+)px,\s*(-?[\d.]+)px\)/);
-        if (!m) continue;
-        var col = Math.round(parseFloat(m[1]) / cell);
-        var row = Math.round(parseFloat(m[2]) / cell);
+        var xy = extractTranslatePx(lastMoves[i]);
+        if (!xy) continue;
+        var col = Math.round(xy.x / cell);
+        var row = Math.round(xy.y / cell);
         var file = flipped ? 7 - col : col;
         var rank = flipped ? row : 7 - row;
         if (file >= 0 && file <= 7 && rank >= 0 && rank <= 7 && rows[rank][file]) {
