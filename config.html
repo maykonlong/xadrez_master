@@ -47,10 +47,10 @@
       <label for="strengthPreset">Perfil de força do motor</label>
       <select id="strengthPreset">
         <option value="custom">Personalizado (manter valores atuais)</option>
-        <option value="fast">Rápido (0.8s · 256MB Hash · Multi-core)</option>
-        <option value="balanced">Equilibrado (1.5s · 256MB Hash · Multi-core)</option>
-        <option value="supergm">Super-GM Pro (1.8s · 512MB Hash · Padrão nativo)</option>
-        <option value="ultra">Ultra Profundo (3.5s · 1024MB Hash · Análise de torneio)</option>
+        <option value="fast">Ultra Fluido (0.7s · 128MB Hash · PC leve)</option>
+        <option value="balanced">Super-GM Fluido (1.2s · 256MB Hash · Padrão sem travar)</option>
+        <option value="supergm">Torneio Pesado (2.2s · 512MB Hash · Profundidade extra)</option>
+        <option value="ultra">Análise Profunda (3.5s · 512MB Hash · Estudo offline)</option>
       </select>
     </div>
     <div class="grupo">
@@ -202,10 +202,10 @@
   var btnEl = document.getElementById('btnSalvar');
 
   var STRENGTH_PRESETS = {
-    fast:     { time: 0.8, skill: 20, threads: 0, hash: 256,  syzygy: true },
-    balanced: { time: 1.5, skill: 20, threads: 0, hash: 256,  syzygy: true },
-    supergm:  { time: 1.8, skill: 20, threads: 0, hash: 512,  syzygy: true },
-    ultra:    { time: 3.5, skill: 20, threads: 0, hash: 1024, syzygy: true }
+    fast:     { time: 0.7, skill: 20, threads: 0, hash: 128, syzygy: true },
+    balanced: { time: 1.2, skill: 20, threads: 0, hash: 256, syzygy: true },
+    supergm:  { time: 2.2, skill: 20, threads: 0, hash: 512, syzygy: true },
+    ultra:    { time: 3.5, skill: 20, threads: 0, hash: 512, syzygy: true }
   };
 
   strengthPresetEl.addEventListener('change', function(){
@@ -316,10 +316,10 @@
       ai_base_url: urlEl.value.trim(),
       ai_model: modelEl.value.trim(),
       stockfish_path: sfPathEl.value.trim(),
-      stockfish_time_limit: parseFloat(sfTimeEl.value) || 1.8,
+      stockfish_time_limit: parseFloat(sfTimeEl.value) || 1.2,
       stockfish_skill_level: skillVal,
       stockfish_threads: isNaN(parsedThreads) ? 0 : Math.max(0, Math.min(32, parsedThreads)),
-      stockfish_hash: isNaN(parsedHash) ? 512 : Math.max(16, Math.min(2048, parsedHash)),
+      stockfish_hash: isNaN(parsedHash) ? 256 : Math.max(16, Math.min(2048, parsedHash)),
       use_syzygy_tb: !!syzygyEl.checked,
       use_masters_book: !!useMastersBookEl.checked,
       enable_ponder: !!enablePonderEl.checked,

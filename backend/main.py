@@ -13,6 +13,7 @@ import math
 import time
 import asyncio
 import shutil
+import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
@@ -67,10 +68,11 @@ def normalize_ai_base_url(url: str) -> str:
 
 
 def auto_threads() -> int:
+    """Keep at least half of CPU cores free so the browser never lags or freezes."""
     cpus = os.cpu_count() or 4
     if cpus <= 4:
-        return max(1, cpus - 1)
-    return min(8, cpus - 2)
+        return max(1, cpus // 2)
+    return min(6, cpus // 2)
 
 
 def _parse_int_env(name: str, default: int, lo: int, hi: int) -> int:
@@ -111,12 +113,12 @@ def find_stockfish(wanted: str = "") -> str:
 # ---------------------------------------------------------------------------
 STOCKFISH_PATH: str = find_stockfish(os.getenv("STOCKFISH_PATH", ""))
 try:
-    STOCKFISH_TIME_LIMIT: float = float(os.getenv("STOCKFISH_TIME_LIMIT", "1.8"))
+    STOCKFISH_TIME_LIMIT: float = float(os.getenv("STOCKFISH_TIME_LIMIT", "1.2"))
 except ValueError:
-    STOCKFISH_TIME_LIMIT = 1.8
+    STOCKFISH_TIME_LIMIT = 1.2
 STOCKFISH_SKILL_LEVEL: int = _parse_int_env("STOCKFISH_SKILL_LEVEL", 20, 0, 20)
 STOCKFISH_THREADS: int = _parse_int_env("STOCKFISH_THREADS", 0, 0, 32)  # 0 = auto
-STOCKFISH_HASH: int = _parse_int_env("STOCKFISH_HASH", 512, 16, 2048)
+STOCKFISH_HASH: int = _parse_int_env("STOCKFISH_HASH", 256, 16, 2048)
 USE_SYZYGY_TB: bool = _parse_bool_env("USE_SYZYGY_TB", True)
 USE_MASTERS_BOOK: bool = _parse_bool_env("USE_MASTERS_BOOK", True)
 ENABLE_PONDER: bool = _parse_bool_env("ENABLE_PONDER", True)
@@ -213,10 +215,10 @@ class ConfigSaveRequest(BaseModel):
     ai_base_url: str = Field("")
     ai_model: str = Field("")
     stockfish_path: str = Field("")
-    stockfish_time_limit: float = Field(1.8)
+    stockfish_time_limit: float = Field(1.2)
     stockfish_skill_level: int = Field(20)
     stockfish_threads: int = Field(0)
-    stockfish_hash: int = Field(512)
+    stockfish_hash: int = Field(256)
     use_syzygy_tb: bool = Field(True)
     use_masters_book: bool = Field(True)
     enable_ponder: bool = Field(True)
@@ -261,8 +263,14 @@ def start_engine() -> None:
         return
     try:
         threads = effective_threads()
-        print(f"[Backend] Starting Stockfish at {STOCKFISH_PATH} (Threads={threads}, Hash={STOCKFISH_HASH}MB)...")
-        engine = chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH)
+        print(f"[Backend] Starting Stockfish at {STOCKFISH_PATH} (Threads={threads}, Hash={STOCKFISH_HASH}MB, Priority=BELOW_NORMAL)...")
+        popen_kwargs: Dict[str, Any] = {}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            )
+        engine = chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH, **popen_kwargs)
         opts: Dict[str, Any] = {"Threads": threads, "Hash": STOCKFISH_HASH}
         if 0 <= STOCKFISH_SKILL_LEVEL <= 20 and "Skill Level" in engine.options:
             opts["Skill Level"] = STOCKFISH_SKILL_LEVEL
@@ -1006,7 +1014,7 @@ async def _compute_full_wire(
     # 2) Multi-core Stockfish 17.1 NNUE
     if not candidates:
         base_t = time_override if time_override is not None else (
-            max(STOCKFISH_TIME_LIMIT, 2.5) if deep_mode else STOCKFISH_TIME_LIMIT
+            max(STOCKFISH_TIME_LIMIT, 2.0) if deep_mode else STOCKFISH_TIME_LIMIT
         )
         async with _engine_lock:
             if engine is None:
@@ -1078,20 +1086,19 @@ async def _compute_full_wire(
 
 async def _run_ponder_background(opp_fen: str, multipv: int, include_threat: bool, deep_mode: bool) -> None:
     """
-    While the opponent thinks, predict their top reply (quick 0.35s search)
-    and pre-compute + cache our best counter-move so it returns in <10ms if played!
+    Gentle background pre-analysis while opponent thinks (BELOW_NORMAL OS priority).
+    Waits 0.5s so fast moves never queue wasted CPU work, then predicts top reply + counter.
     """
     try:
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.50)
         board = parse_fen_gracefully(opp_fen)
         if board is None or not board.is_valid() or board.is_game_over():
             return
 
-        # Step 1: quick prediction of opponent's most likely move
         async with _engine_lock:
             if engine is None:
                 return
-            info = await asyncio.to_thread(engine.analyse, board, chess.engine.Limit(time=0.35))
+            info = await asyncio.to_thread(engine.analyse, board, chess.engine.Limit(time=0.22))
         pv = info.get("pv") if isinstance(info, dict) else None
         if not pv:
             return
@@ -1108,14 +1115,13 @@ async def _run_ponder_background(opp_fen: str, multipv: int, include_threat: boo
         if _move_cache.get(next_key) is not None:
             return
 
-        # Step 2: pre-analyze our response to opponent's expected move
         wire = await _compute_full_wire(
             next_board,
             multipv=multipv,
             include_threat=include_threat,
             deep_mode=deep_mode,
             prev_eval_cp=None,
-            time_override=min(STOCKFISH_TIME_LIMIT, 1.2),
+            time_override=min(STOCKFISH_TIME_LIMIT, 0.65),
         )
         if wire.get("uci") != "N/A":
             wire["ponder_hit"] = True

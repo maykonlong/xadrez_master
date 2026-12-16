@@ -1276,16 +1276,71 @@
     );
   }
 
-  // Faster adaptive debounce (140ms)
+  // Smooth anti-lag debounce (240ms) + idle scheduling (zero browser frame drops)
   var debounceTimer = null;
   function scheduleAnalyze() {
+    if (document.hidden) return;
     clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(function () { analyze(false); }, 140);
+    debounceTimer = setTimeout(function () {
+      if (document.hidden) return;
+      if (typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(function () { analyze(false); }, { timeout: 120 });
+      } else {
+        window.requestAnimationFrame(function () { analyze(false); });
+      }
+    }, 240);
+  }
+
+  function isOwnOverlayNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    var id = node.id || '';
+    if (id === 'chess-pro-arrow-layer' || id === 'chess-pro-overlay') return true;
+    return !!(node.closest && (node.closest('#chess-pro-arrow-layer') || node.closest('#chess-pro-overlay')));
+  }
+
+  function isChessPieceOrMoveNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (isOwnOverlayNode(node)) return false;
+    var tag = node.tagName ? node.tagName.toUpperCase() : '';
+    if (tag === 'PIECE') return true;
+    var cls = (node.className && node.className.baseVal !== undefined ? node.className.baseVal : node.className) || '';
+    if (typeof cls === 'string') {
+      if (cls.indexOf('piece') >= 0 || cls.indexOf('highlight') >= 0 || cls.indexOf('last-move') >= 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasRelevantMutation(mutations, boardNode) {
+    for (var i = 0; i < mutations.length; i++) {
+      var m = mutations[i];
+      if (isOwnOverlayNode(m.target)) continue;
+
+      if (m.type === 'attributes') {
+        if (m.target === boardNode && m.attributeName === 'class') return true;
+        if (isChessPieceOrMoveNode(m.target)) return true;
+        continue;
+      }
+
+      if (m.type === 'childList') {
+        var added = m.addedNodes;
+        for (var a = 0; a < added.length; a++) {
+          if (isChessPieceOrMoveNode(added[a])) return true;
+        }
+        var removed = m.removedNodes;
+        for (var r = 0; r < removed.length; r++) {
+          if (isChessPieceOrMoveNode(removed[r])) return true;
+        }
+      }
+    }
+    return false;
   }
 
   // ---------- SPA Watchdog (auto-reconnect when Chess.com / Lichess replaces board DOM) ----------
   var observedBoardEl = null;
   var activeObserver = null;
+  var lastFocusSyncAt = 0;
 
   function attachObserver(target) {
     if (activeObserver) {
@@ -1294,7 +1349,11 @@
     observedBoardEl = target;
     resetGameState();
     ensureCard();
-    activeObserver = new MutationObserver(function () { scheduleAnalyze(); });
+    activeObserver = new MutationObserver(function (mutations) {
+      if (hasRelevantMutation(mutations, target)) {
+        scheduleAnalyze();
+      }
+    });
     activeObserver.observe(target, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
     checkHealth(function () {
       analyze(false);
@@ -1306,14 +1365,18 @@
     if (target) attachObserver(target);
 
     setInterval(function () {
+      if (document.hidden) return;
       var current = boardElement();
       if (current && (!observedBoardEl || !document.contains(observedBoardEl) || current !== observedBoardEl)) {
         attachObserver(current);
       }
-    }, 2000);
+    }, 3000);
   }
 
   window.addEventListener('focus', function () {
+    var now = Date.now();
+    if (now - lastFocusSyncAt < 5000) return;
+    lastFocusSyncAt = now;
     checkHealth(function () {
       if (settings.autoAnalyze) scheduleAnalyze();
     });
