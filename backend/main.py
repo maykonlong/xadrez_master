@@ -949,24 +949,53 @@ async def best_move(body: BestMoveRequest, request: Request):
     if board is None:
         return JSONResponse(content=_error_wire("N/A", "**Erro** (FEN inválida ou incompleta)"))
 
+    # Prevent Stockfish 17.1 segfaults (exit code 3221225477) on illegal/transitional DOM boards
+    if not board.is_valid():
+        # If the only issue is inverted turn while the opponent's king is in check, auto-fix the turn
+        if board.status() == chess.STATUS_OPPOSITE_CHECK:
+            board.turn = not board.turn
+        if not board.is_valid():
+            return JSONResponse(
+                content=_error_wire("N/A", "**Aguardando tabuleiro** (posição em transição)")
+            )
+
+    normalized_cache_key = f"{board.fen()}:{site}:{multipv}:{body.include_threat}"
+    cached_norm = _move_cache.get(normalized_cache_key)
+    if cached_norm:
+        return JSONResponse(content=cached_norm)
+
     if board.is_game_over():
         return JSONResponse(content=_error_wire("Fim", "**Fim de jogo** (partida já encerrada)"))
-
-    if engine is None:
-        return JSONResponse(content=_error_wire("N/A", "**Erro** (Stockfish não disponível)"))
 
     try:
         async with _engine_lock:
             if engine is None:
+                await asyncio.to_thread(start_engine)
+            if engine is None:
                 return JSONResponse(content=_error_wire("N/A", "**Erro** (Stockfish não disponível)"))
-            candidates, threat = await asyncio.to_thread(
-                _analyse_position_sync,
-                engine,
-                board,
-                STOCKFISH_TIME_LIMIT,
-                multipv,
-                body.include_threat,
-            )
+
+            try:
+                candidates, threat = await asyncio.to_thread(
+                    _analyse_position_sync,
+                    engine,
+                    board,
+                    STOCKFISH_TIME_LIMIT,
+                    multipv,
+                    body.include_threat,
+                )
+            except (chess.engine.EngineTerminatedError, chess.engine.EngineError, BrokenPipeError, OSError) as eng_exc:
+                print(f"[WARNING] Stockfish crashed ({eng_exc}); restarting engine and retrying once...")
+                await asyncio.to_thread(start_engine)
+                if engine is None:
+                    return JSONResponse(content=_error_wire("N/A", "**Erro** (Stockfish não pôde ser reiniciado)"))
+                candidates, threat = await asyncio.to_thread(
+                    _analyse_position_sync,
+                    engine,
+                    board,
+                    STOCKFISH_TIME_LIMIT,
+                    multipv,
+                    body.include_threat,
+                )
 
         if not candidates:
             return JSONResponse(content=_error_wire("N/A", "**Sem lances legais**"))
@@ -1018,6 +1047,7 @@ async def best_move(body: BestMoveRequest, request: Request):
         }
 
         _move_cache.set(cache_key, wire)
+        _move_cache.set(normalized_cache_key, wire)
         return JSONResponse(content=wire)
 
     except Exception as exc:

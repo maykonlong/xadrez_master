@@ -134,6 +134,18 @@
     return String(cls).split(/\s+/);
   }
 
+  function hasBothKings(rows) {
+    var wk = 0;
+    var bk = 0;
+    for (var r = 0; r < 8; r++) {
+      for (var f = 0; f < 8; f++) {
+        if (rows[r][f] === 'K') wk++;
+        else if (rows[r][f] === 'k') bk++;
+      }
+    }
+    return wk === 1 && bk === 1;
+  }
+
   function otherColor(c) {
     return c === 'w' ? 'b' : 'w';
   }
@@ -163,7 +175,7 @@
       rows[sqName.rank][sqName.file] = letter;
       pieceCount++;
     });
-    if (pieceCount < 2) return null;
+    if (pieceCount < 2 || !hasBothKings(rows)) return null;
     var turn = detectChessComTurn(board, flipped, rows);
     return { fen: fenFromRows(rows, turn), flipped: flipped, turn: turn };
   }
@@ -234,7 +246,7 @@
       pieceCount++;
     });
 
-    if (pieceCount < 2) return null;
+    if (pieceCount < 2 || !hasBothKings(rows)) return null;
     var turn = detectLichessTurn(board, flipped, rows, cell);
     return { fen: fenFromRows(rows, turn), flipped: flipped, turn: turn };
   }
@@ -699,7 +711,12 @@
     apiRequest(
       '/best-move',
       'POST',
-      { fen: pos.fen, site: site, multipv: 3, include_threat: true },
+      {
+        fen: pos.fen,
+        site: site,
+        multipv: settings.showTop3Arrows ? 3 : 1,
+        include_threat: settings.showThreatArrow
+      },
       function (res) {
         analyzing = false;
         if (!res || !res.data) {
