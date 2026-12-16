@@ -82,7 +82,9 @@ echo  Tentando abrir o navegador mesmo assim...
 goto ABRIR
 
 :ONLINE
-echo  Servidor no ar! Abrindo a pagina de configuracao...
+findstr /R /C:"^AI_API_KEY=..*" backend\.env | findstr /V /C:"sua_chave_api_aqui" >nul 2>&1
+if not errorlevel 1 goto JA_CONFIGURADO
+echo  Servidor no ar! Abrindo a pagina de configuracao (primeira vez)...
 :ABRIR
 start "" http://127.0.0.1:8000/
 
@@ -96,6 +98,20 @@ echo      ^> Modo do desenvolvedor ^> Carregar sem compactacao
 echo      ^> pasta extension DESTE projeto.
 echo   3) Abra o Chess.com ou Lichess e jogue.
 echo  ==============================================
+goto FIM_MSG
+
+:JA_CONFIGURADO
+echo  Servidor no ar!
+echo  Sua chave da IA e configuracoes ja estao salvas em backend\.env.
+echo  Voce NAO precisa digitar a chave novamente.
+echo  Para alterar configuracoes quando quiser, abra: http://127.0.0.1:8000/
+echo.
+echo  ==============================================
+echo   PRONTO! Servidor ativo em http://127.0.0.1:8000
+echo   Abra o Chess.com ou Lichess para usar.
+echo  ==============================================
+
+:FIM_MSG
 echo.
 echo  O servidor roda na outra janela. Para parar, feche aquela janela.
 echo  Esta janela pode ser fechada.

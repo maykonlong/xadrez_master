@@ -28,12 +28,15 @@
   .status.ok { display:block; background:#1e3a21; color:#a7d97b; border:1px solid #3f6212; }
   .status.erro { display:block; background:#3a1e1e; color:#fca5a5; border:1px solid #7f1d1d; }
   .status b { color:#fff; }
+  .saved-banner { display:none; margin-bottom:16px; padding:11px 13px; border-radius:8px; background:#1e3a21; color:#a7d97b; border:1px solid #3f6212; font-size:.9rem; line-height:1.45; }
+  .saved-banner.visible { display:block; }
 </style>
 </head>
 <body>
 <div class="container">
   <h1>Chess Pro Assistant v2.0</h1>
   <p class="sub">Cole sua chave da IA (opcional), ajuste as opções e clique em <b>Salvar</b>. O Stockfish roda com análise MultiPV (Top 3), WDL, linha principal e detecção de ameaças automaticamente.</p>
+  <div id="savedBanner" class="saved-banner"></div>
   <form id="form">
     <div class="grupo">
       <label for="preset">Provedor da IA (explicações de treinador)</label>
@@ -116,10 +119,33 @@
   var sfTimeEl = document.getElementById('stockfishTime');
   var skillEl = document.getElementById('skillLevel');
   var statusEl = document.getElementById('status');
+  var savedBannerEl = document.getElementById('savedBanner');
   var btnEl = document.getElementById('btnSalvar');
 
   var hasSavedAiKey = false;
   var hasSavedToken = false;
+
+  function detectPreset(baseUrl, hasKey) {
+    var u = String(baseUrl || '').toLowerCase();
+    if (!hasKey) return 'sem_ia';
+    if (u.indexOf('openrouter') >= 0) return 'openrouter';
+    if (u.indexOf('deepseek') >= 0) return 'deepseek';
+    if (u.indexOf('groq') >= 0) return 'groq';
+    if (u.indexOf('openai.com') >= 0) return 'openai';
+    return 'openrouter';
+  }
+
+  function updateSavedBanner(maskedKey, modelName, engineReady) {
+    if (maskedKey) {
+      savedBannerEl.className = 'saved-banner visible';
+      savedBannerEl.textContent = '✓ Chave da IA já salva e ativa (' + maskedKey + ' · ' + (modelName || '') + ') — você NÃO precisa digitar novamente. Deixe o campo vazio para mantê-la.';
+    } else if (engineReady) {
+      savedBannerEl.className = 'saved-banner visible';
+      savedBannerEl.textContent = '✓ Stockfish pronto em modo local (sem chave da IA). Cole uma chave abaixo só se quiser explicações via IA.';
+    } else {
+      savedBannerEl.className = 'saved-banner';
+    }
+  }
 
   presetEl.addEventListener('change', function(){
     var p = PRESETS[presetEl.value];
@@ -145,16 +171,18 @@
     if (typeof cfg.stockfish_time_limit === 'number') sfTimeEl.value = cfg.stockfish_time_limit;
     if (typeof cfg.stockfish_skill_level === 'number') skillEl.value = cfg.stockfish_skill_level;
     if (cfg.stockfish_path) sfPathEl.placeholder = 'Auto: ' + cfg.stockfish_path;
+    presetEl.value = detectPreset(cfg.ai_base_url, !!cfg.ai_api_key_masked);
     if (cfg.ai_api_key_masked) {
       hasSavedAiKey = true;
-      apiKeyEl.placeholder = 'Chave salva (' + cfg.ai_api_key_masked + ') — deixe vazio para manter';
-      aiKeyHint.textContent = 'Já existe uma chave salva no backend/.env. Deixe vazio para mantê-la ou escolha "Sem IA" para limpar.';
+      apiKeyEl.placeholder = 'Chave já salva (' + cfg.ai_api_key_masked + ') — deixe vazio para manter';
+      aiKeyHint.textContent = 'Chave já salva em backend/.env. Deixe vazio para mantê-la ou escolha "Sem IA" para remover.';
     }
     if (cfg.api_access_token_masked) {
       hasSavedToken = true;
       accessTokenEl.placeholder = 'Token salvo (' + cfg.api_access_token_masked + ') — deixe vazio para manter';
       tokenHint.textContent = 'Proteção remota ATIVA (' + cfg.api_access_token_masked + '). Deixe vazio para manter o token atual.';
     }
+    updateSavedBanner(cfg.ai_api_key_masked, cfg.ai_model, cfg.engine_ready);
   }).catch(function(){});
 
   form.addEventListener('submit', function(ev){
@@ -185,6 +213,15 @@
     fetch('/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(dados) })
       .then(function(r){ return r.json(); }).then(function(res){
         if (res.status === 'ok') {
+          hasSavedAiKey = !!res.ai_api_key_masked;
+          hasSavedToken = !!res.api_access_token_masked;
+          if (res.ai_base_url) urlEl.value = res.ai_base_url;
+          apiKeyEl.value = '';
+          accessTokenEl.value = '';
+          if (res.ai_api_key_masked) {
+            apiKeyEl.placeholder = 'Chave já salva (' + res.ai_api_key_masked + ') — deixe vazio para manter';
+          }
+          updateSavedBanner(res.ai_api_key_masked, modelEl.value.trim(), res.engine_ready);
           mostrar('ok', [
             'Pronto, configuração salva em backend/.env!',
             res.engine_ready ? 'Stockfish pronto com análise MultiPV + WDL + ameaças.' : 'Aviso: Stockfish não encontrado — rode o iniciar.bat pela primeira vez.',

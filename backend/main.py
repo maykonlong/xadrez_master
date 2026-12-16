@@ -33,9 +33,19 @@ DEFAULT_STOCKFISH_PATH = str(PROJECT_DIR / "stockfish" / "stockfish" / "stockfis
 # Load environment variables from backend/.env (explicit path: works from any cwd)
 try:
     from dotenv import load_dotenv
-    load_dotenv(ENV_PATH)
+    load_dotenv(ENV_PATH, override=True)
 except Exception:
     pass
+
+
+def normalize_ai_base_url(url: str) -> str:
+    """Fix common provider URL typos (e.g. api.openrouter.com -> openrouter.ai/api/v1)."""
+    clean = (url or "").strip().rstrip("/")
+    if not clean:
+        return "https://openrouter.ai/api/v1"
+    if "api.openrouter.com" in clean.lower():
+        return "https://openrouter.ai/api/v1"
+    return clean
 
 
 def find_stockfish(wanted: str = "") -> str:
@@ -73,9 +83,9 @@ try:
     STOCKFISH_SKILL_LEVEL: int = int(os.getenv("STOCKFISH_SKILL_LEVEL", "20"))
 except ValueError:
     STOCKFISH_SKILL_LEVEL = 20
-AI_BASE_URL: str = os.getenv("AI_BASE_URL", "https://api.deepseek.com/v1")
-AI_API_KEY: str = os.getenv("AI_API_KEY", "")
-AI_MODEL: str = os.getenv("AI_MODEL", "deepseek-chat")
+AI_BASE_URL: str = normalize_ai_base_url(os.getenv("AI_BASE_URL", "https://openrouter.ai/api/v1"))
+AI_API_KEY: str = os.getenv("AI_API_KEY", "").strip()
+AI_MODEL: str = os.getenv("AI_MODEL", "openrouter/free").strip() or "openrouter/free"
 API_ACCESS_TOKEN: str = os.getenv("API_ACCESS_TOKEN", "").strip()
 HOST: str = os.getenv("HOST", "127.0.0.1")
 PORT: int = int(os.getenv("PORT", "8000"))
@@ -166,6 +176,8 @@ def start_engine() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global engine
+    ai_status = f"configurada ({AI_MODEL} @ {AI_BASE_URL})" if (AI_API_KEY and AI_API_KEY != "sua_chave_api_aqui") else "modo local (sem chave)"
+    print(f"[Backend] Configuracao carregada de backend/.env | IA: {ai_status}")
     start_engine()
     try:
         yield
@@ -802,10 +814,10 @@ async def save_config(body: ConfigSaveRequest, request: Request):
         STOCKFISH_SKILL_LEVEL = max(0, min(20, int(body.stockfish_skill_level)))
     except (TypeError, ValueError):
         STOCKFISH_SKILL_LEVEL = 20
-    AI_BASE_URL = (body.ai_base_url or "").strip() or "https://api.deepseek.com/v1"
+    AI_BASE_URL = normalize_ai_base_url(body.ai_base_url)
     if body.ai_api_key != KEEP_SENTINEL:
         AI_API_KEY = (body.ai_api_key or "").strip()
-    AI_MODEL = (body.ai_model or "").strip() or "deepseek-chat"
+    AI_MODEL = (body.ai_model or "").strip() or "openrouter/free"
     if body.api_access_token != KEEP_SENTINEL:
         API_ACCESS_TOKEN = (body.api_access_token or "").strip()
 
@@ -814,12 +826,17 @@ async def save_config(body: ConfigSaveRequest, request: Request):
     async with _engine_lock:
         await asyncio.to_thread(start_engine)
 
+    masked_ai = ("••••••••" + AI_API_KEY[-4:]) if AI_API_KEY and AI_API_KEY != "sua_chave_api_aqui" else ""
+    masked_token = ("••••••••" + API_ACCESS_TOKEN[-4:]) if API_ACCESS_TOKEN else ""
     return JSONResponse(
         content={
             "status": "ok",
             "engine_ready": engine is not None,
             "stockfish_path": STOCKFISH_PATH,
             "auth_required": bool(API_ACCESS_TOKEN),
+            "ai_api_key_masked": masked_ai,
+            "api_access_token_masked": masked_token,
+            "ai_base_url": AI_BASE_URL,
             "message": "Configuracao salva em backend/.env e aplicada sem reiniciar.",
         }
     )
