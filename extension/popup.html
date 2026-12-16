@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<title>Chess Pro Assistant</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    width: 360px;
+    background: #18181b;
+    color: #e4e4e7;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 14px;
+    background: #1f1f23;
+    border-bottom: 1px solid #27272a;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 700;
+    font-size: 13.5px;
+    color: #fafafa;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #71717a;
+  }
+  .dot.ok { background: #81b64c; box-shadow: 0 0 8px #81b64c; }
+  .dot.err { background: #ef4444; box-shadow: 0 0 8px #ef4444; }
+  .version { font-size: 11px; color: #71717a; }
+  .body { padding: 12px 14px; display: flex; flex-direction: column; gap: 12px; }
+  .card {
+    background: #202024;
+    border: 1px solid #2e2e33;
+    border-radius: 10px;
+    padding: 10px 12px;
+  }
+  .card-title {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: #a1a1aa;
+    font-weight: 600;
+    margin-bottom: 8px;
+  }
+  label { display: block; font-size: 11.5px; color: #d4d4d8; margin-bottom: 4px; }
+  input[type="text"], input[type="password"] {
+    width: 100%;
+    padding: 8px 10px;
+    background: #18181b;
+    border: 1px solid #3f3f46;
+    border-radius: 7px;
+    color: #fafafa;
+    font-size: 12px;
+    margin-bottom: 8px;
+  }
+  input:focus { outline: 2px solid #81b64c; border-color: #81b64c; }
+  .toggles { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+  .toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    font-size: 12px;
+    color: #e4e4e7;
+    margin-bottom: 0;
+  }
+  .toggle input { accent-color: #81b64c; width: 14px; height: 14px; }
+  .row { display: flex; gap: 8px; }
+  button {
+    flex: 1;
+    padding: 8px 10px;
+    border-radius: 7px;
+    border: 1px solid #3f3f46;
+    background: #27272a;
+    color: #fafafa;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:hover { background: #3f3f46; }
+  button.primary { background: #81b64c; border-color: #81b64c; color: #18181b; }
+  button.primary:hover { background: #93c85c; }
+  button:disabled { opacity: 0.55; cursor: default; }
+  .status {
+    margin-top: 8px;
+    font-size: 11.5px;
+    padding: 7px 9px;
+    border-radius: 6px;
+    display: none;
+  }
+  .status.ok { display: block; background: #1e3a21; color: #a7d97b; border: 1px solid #3f6212; }
+  .status.err { display: block; background: #3a1e1e; color: #fca5a5; border: 1px solid #7f1d1d; }
+  .fen-result {
+    margin-top: 8px;
+    padding: 8px 10px;
+    background: #18181b;
+    border: 1px solid #2e2e33;
+    border-radius: 8px;
+    display: none;
+    font-size: 12px;
+  }
+  .fen-result.visible { display: block; }
+  .fen-move { font-weight: 700; color: #81b64c; font-size: 13.5px; margin-bottom: 4px; }
+  .fen-coach { color: #d4d4d8; margin-bottom: 6px; }
+  .fen-pv { font-family: monospace; font-size: 11.5px; color: #a1a1aa; margin-bottom: 6px; }
+  .fen-cands { display: flex; flex-direction: column; gap: 3px; }
+  .fen-cand {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11.5px;
+    padding: 3px 6px;
+    border-radius: 5px;
+    background: #222227;
+  }
+  .hint { font-size: 11px; color: #71717a; margin-top: 4px; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <span>♟ Chess Pro</span>
+      <span id="statusDot" class="dot"></span>
+    </div>
+    <span class="version">v2.0</span>
+  </div>
+
+  <div class="body">
+    <div class="card">
+      <div class="card-title">Servidor (Local ou Remoto)</div>
+      <label for="serverUrl">URL do servidor</label>
+      <input type="text" id="serverUrl" placeholder="http://127.0.0.1:8000 ou https://seu-tunel.trycloudflare.com">
+      <label for="apiToken">Token de acesso remoto (opcional)</label>
+      <input type="password" id="apiToken" placeholder="Necessário apenas se configurou API_ACCESS_TOKEN">
+      <div class="toggles">
+        <label class="toggle"><input type="checkbox" id="showTop3" checked> Mostrar Top 3 setas (MultiPV)</label>
+        <label class="toggle"><input type="checkbox" id="showThreat" checked> Destacar ameaça do adversário</label>
+      </div>
+      <div class="row">
+        <button id="btnSave" class="primary" type="button">Salvar e testar</button>
+        <button id="btnOpenConfig" type="button">Abrir Config</button>
+      </div>
+      <div id="connStatus" class="status"></div>
+      <div class="hint">Sincroniza na sua conta Chrome. Para usar de fora de casa, exponha o servidor via Tailscale ou Cloudflare Tunnel.</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Estudo Rápido por FEN</div>
+      <label for="fenInput">Cole qualquer FEN para analisar</label>
+      <input type="text" id="fenInput" placeholder="rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1">
+      <div class="row">
+        <button id="btnAnalyzeFen" class="primary" type="button">Analisar posição</button>
+      </div>
+      <div id="fenResult" class="fen-result"></div>
+    </div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,215 @@
+/**
+ * Chess Pro Assistant - Popup Script
+ * Manages local/remote server settings (chrome.storage.sync) and quick FEN study analysis.
+ */
+(function () {
+  'use strict';
+
+  var DEFAULT_SERVER = 'http://127.0.0.1:8000';
+
+  var serverUrlEl = document.getElementById('serverUrl');
+  var apiTokenEl = document.getElementById('apiToken');
+  var showTop3El = document.getElementById('showTop3');
+  var showThreatEl = document.getElementById('showThreat');
+  var btnSave = document.getElementById('btnSave');
+  var btnOpenConfig = document.getElementById('btnOpenConfig');
+  var connStatus = document.getElementById('connStatus');
+  var statusDot = document.getElementById('statusDot');
+  var fenInput = document.getElementById('fenInput');
+  var btnAnalyzeFen = document.getElementById('btnAnalyzeFen');
+  var fenResult = document.getElementById('fenResult');
+
+  function normalizeUrl(raw) {
+    var u = String(raw || '').trim().replace(/\/+$/, '');
+    if (!u) return DEFAULT_SERVER;
+    if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
+    return u;
+  }
+
+  function setStatus(ok, text) {
+    connStatus.className = 'status ' + (ok ? 'ok' : 'err');
+    connStatus.textContent = text;
+    statusDot.className = 'dot ' + (ok ? 'ok' : 'err');
+  }
+
+  function requestHostPermission(serverUrl, cb) {
+    try {
+      var parsed = new URL(serverUrl);
+      var originPattern = parsed.origin + '/*';
+      if (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') {
+        cb(true);
+        return;
+      }
+      if (!chrome.permissions || !chrome.permissions.request) {
+        cb(true);
+        return;
+      }
+      chrome.permissions.contains({ origins: [originPattern] }, function (has) {
+        if (has) { cb(true); return; }
+        chrome.permissions.request({ origins: [originPattern] }, function (granted) {
+          cb(!!granted);
+        });
+      });
+    } catch (_e) {
+      cb(false);
+    }
+  }
+
+  function apiCall(serverUrl, path, method, token, body, cb) {
+    var headers = {};
+    if (body) headers['Content-Type'] = 'application/json';
+    if (token) headers['X-API-Key'] = token;
+    chrome.runtime.sendMessage(
+      {
+        type: 'CHESS_PRO_API',
+        url: serverUrl + path,
+        method: method || 'GET',
+        headers: headers,
+        body: body
+      },
+      function (res) {
+        if (chrome.runtime.lastError || !res) {
+          cb({ ok: false, status: 0, error: 'Erro de comunicação interna da extensão.' });
+          return;
+        }
+        cb(res);
+      }
+    );
+  }
+
+  function testConnection(serverUrl, token) {
+    setStatus(true, 'Testando conexão...');
+    apiCall(serverUrl, '/health', 'GET', token, null, function (res) {
+      if (!res.ok || !res.data) {
+        setStatus(false, 'Servidor offline ou inacessível em ' + serverUrl);
+        return;
+      }
+      var d = res.data;
+      if (!d.engine_ready) {
+        setStatus(false, 'Servidor online, mas Stockfish não está pronto.');
+        return;
+      }
+      if (d.auth_required && !token) {
+        setStatus(false, 'Servidor online, mas exige Token de acesso remoto.');
+        return;
+      }
+      setStatus(true, 'Conectado! Stockfish pronto (v' + (d.version || '2.0') + ').');
+    });
+  }
+
+  // Load saved settings
+  chrome.storage.sync.get(
+    {
+      serverUrl: DEFAULT_SERVER,
+      apiToken: '',
+      showTop3Arrows: true,
+      showThreatArrow: true
+    },
+    function (items) {
+      serverUrlEl.value = items.serverUrl || DEFAULT_SERVER;
+      apiTokenEl.value = items.apiToken || '';
+      showTop3El.checked = items.showTop3Arrows !== false;
+      showThreatEl.checked = items.showThreatArrow !== false;
+      testConnection(normalizeUrl(serverUrlEl.value), apiTokenEl.value.trim());
+    }
+  );
+
+  btnSave.addEventListener('click', function () {
+    var url = normalizeUrl(serverUrlEl.value);
+    var token = apiTokenEl.value.trim();
+    serverUrlEl.value = url;
+
+    requestHostPermission(url, function (granted) {
+      if (!granted) {
+        setStatus(false, 'Permissão de acesso ao host remoto não concedida.');
+        return;
+      }
+      chrome.storage.sync.set(
+        {
+          serverUrl: url,
+          apiToken: token,
+          showTop3Arrows: showTop3El.checked,
+          showThreatArrow: showThreatEl.checked
+        },
+        function () {
+          testConnection(url, token);
+        }
+      );
+    });
+  });
+
+  btnOpenConfig.addEventListener('click', function () {
+    var url = normalizeUrl(serverUrlEl.value);
+    chrome.tabs.create({ url: url + '/' });
+  });
+
+  btnAnalyzeFen.addEventListener('click', function () {
+    var fen = fenInput.value.trim();
+    if (!fen) {
+      fenResult.className = 'fen-result visible';
+      fenResult.textContent = 'Cole uma string FEN válida acima.';
+      return;
+    }
+    var url = normalizeUrl(serverUrlEl.value);
+    var token = apiTokenEl.value.trim();
+    btnAnalyzeFen.disabled = true;
+    btnAnalyzeFen.textContent = 'Analisando...';
+    fenResult.className = 'fen-result visible';
+    fenResult.textContent = 'Consultando Stockfish (MultiPV)...';
+
+    apiCall(
+      url,
+      '/best-move',
+      'POST',
+      token,
+      { fen: fen, site: 'study', multipv: 3, include_threat: true },
+      function (res) {
+        btnAnalyzeFen.disabled = false;
+        btnAnalyzeFen.textContent = 'Analisar posição';
+
+        fenResult.textContent = '';
+        if (!res.ok || !res.data) {
+          var errMsg = (res.data && res.data.display) || res.error || 'Falha na análise.';
+          fenResult.textContent = errMsg.replace(/\*\*/g, '');
+          return;
+        }
+        var d = res.data;
+        var moveLine = document.createElement('div');
+        moveLine.className = 'fen-move';
+        moveLine.textContent = (d.display || '').replace(/\*\*/g, '') + (d.eval ? '  [' + d.eval + ']' : '');
+        fenResult.appendChild(moveLine);
+
+        if (d.coach) {
+          var coachEl = document.createElement('div');
+          coachEl.className = 'fen-coach';
+          coachEl.textContent = d.coach;
+          fenResult.appendChild(coachEl);
+        }
+
+        if (Array.isArray(d.pv_pt) && d.pv_pt.length) {
+          var pvEl = document.createElement('div');
+          pvEl.className = 'fen-pv';
+          pvEl.textContent = 'Linha: ' + d.pv_pt.join(' → ');
+          fenResult.appendChild(pvEl);
+        }
+
+        if (Array.isArray(d.candidates) && d.candidates.length > 1) {
+          var list = document.createElement('div');
+          list.className = 'fen-cands';
+          d.candidates.forEach(function (c) {
+            var row = document.createElement('div');
+            row.className = 'fen-cand';
+            var left = document.createElement('span');
+            left.textContent = '#' + c.rank + ' ' + c.pt_san + ' (' + c.from + '→' + c.to + ')';
+            var right = document.createElement('span');
+            right.textContent = c.eval + (c.eval_diff ? ' (' + c.eval_diff + ')' : '');
+            row.appendChild(left);
+            row.appendChild(right);
+            list.appendChild(row);
+          });
+          fenResult.appendChild(list);
+        }
+      }
+    );
+  });
+})();

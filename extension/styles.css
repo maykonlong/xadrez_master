@@ -1,21 +1,21 @@
-/* Chess Pro Assistant - Styles */
+/* Chess Pro Assistant v2.0 - Professional Overlay Styles */
 
 #chess-pro-overlay {
   position: fixed;
   bottom: 20px;
   right: 20px;
-  width: 340px;
-  max-height: 400px;
+  width: 365px;
+  max-height: 540px;
   background: #18181b;
   border: 1px solid #27272a;
   border-left: 4px solid #81b64c;
   border-radius: 12px;
-  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.05);
+  box-shadow: 0 12px 42px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.05);
   z-index: 2147483647;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   color: #e4e4e7;
   font-size: 13px;
-  line-height: 1.5;
+  line-height: 1.45;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -23,21 +23,15 @@
 }
 
 #chess-pro-overlay.minimized {
-  width: 48px;
-  max-height: 48px;
-}
-
-#chess-pro-overlay.hidden {
-  transform: translateX(calc(100% + 40px));
-  opacity: 0;
-  pointer-events: none;
+  width: 170px;
+  max-height: 44px;
 }
 
 #chess-pro-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 12px;
+  padding: 9px 12px;
   background: #1f1f23;
   border-bottom: 1px solid #27272a;
   flex-shrink: 0;
@@ -46,29 +40,17 @@
 #chess-pro-title {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-weight: 600;
+  gap: 7px;
+  font-weight: 700;
   font-size: 13px;
   color: #fafafa;
-}
-
-#chess-pro-title svg {
-  width: 18px;
-  height: 18px;
-  color: #81b64c;
-}
-
-#chess-pro-status {
-  display: flex;
-  align-items: center;
-  gap: 6px;
 }
 
 #chess-pro-status-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  transition: background-color 0.3s ease;
+  transition: background-color 0.25s ease;
 }
 
 #chess-pro-status-dot.online {
@@ -81,16 +63,38 @@
   box-shadow: 0 0 8px #ef4444;
 }
 
+.chess-pro-depth-badge {
+  background: rgba(161, 161, 170, 0.14);
+  color: #a1a1aa;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: "SF Mono", "Fira Code", Consolas, monospace;
+}
+
 #chess-pro-eval-badge {
   background: rgba(129, 182, 76, 0.15);
   color: #81b64c;
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
-  font-family: "SF Mono", "Fira Code", "Monaco", monospace;
-  border: 1px solid rgba(129, 182, 76, 0.3);
+  font-family: "SF Mono", "Fira Code", Consolas, monospace;
+  border: 1px solid rgba(129, 182, 76, 0.35);
+}
+
+#chess-pro-eval-badge.eval-neg {
+  background: rgba(239, 68, 68, 0.14);
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+#chess-pro-eval-badge.eval-mate {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.45);
 }
 
 #chess-pro-minimize {
@@ -98,12 +102,10 @@
   border: none;
   color: #71717a;
   cursor: pointer;
-  padding: 4px;
+  padding: 3px 7px;
   border-radius: 6px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: all 0.15s ease;
+  font-size: 13px;
+  transition: background-color 0.15s ease, color 0.15s ease;
   flex-shrink: 0;
 }
 
@@ -112,14 +114,18 @@
   color: #fafafa;
 }
 
-#chess-pro-minimize svg {
-  width: 16px;
-  height: 16px;
+#chess-pro-minimize:focus-visible,
+.chess-pro-btn:focus-visible {
+  outline: 2px solid #81b64c;
+  outline-offset: 1px;
 }
 
 #chess-pro-content {
-  padding: 12px;
+  padding: 10px 12px 12px;
   overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   flex: 1;
 }
 
@@ -127,73 +133,191 @@
   display: none;
 }
 
-.chess-pro-section {
-  margin-bottom: 12px;
+/* Visual Evaluation Bar */
+.chess-pro-evalbar-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: #3f3f46;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
-.chess-pro-section:last-child {
-  margin-bottom: 0;
+.chess-pro-evalbar-white {
+  height: 100%;
+  background: linear-gradient(90deg, #e4e4e7, #fafafa);
+  transition: width 0.3s ease;
 }
 
-.chess-pro-label {
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  color: #71717a;
-  margin-bottom: 6px;
-  font-weight: 500;
+/* WDL Probability Bar */
+.chess-pro-wdl-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
 
+.chess-pro-wdl-bar {
+  display: flex;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: #27272a;
+}
+
+.chess-pro-wdl-win { background: #81b64c; transition: width 0.3s ease; }
+.chess-pro-wdl-draw { background: #71717a; transition: width 0.3s ease; }
+.chess-pro-wdl-loss { background: #ef4444; transition: width 0.3s ease; }
+
+.chess-pro-wdl-labels {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10.5px;
+  font-family: "SF Mono", "Fira Code", Consolas, monospace;
+  color: #a1a1aa;
+}
+
+.chess-pro-wdl-labels .wdl-w { color: #a7d97b; }
+.chess-pro-wdl-labels .wdl-l { color: #fca5a5; }
+
+/* Primary Move Box */
 .chess-pro-move-display {
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 500;
   color: #fafafa;
   line-height: 1.4;
-  background: rgba(255, 255, 255, 0.03);
-  padding: 10px 12px;
+  background: rgba(255, 255, 255, 0.04);
+  padding: 9px 11px;
   border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.07);
 }
 
 .chess-pro-move-display strong {
   color: #81b64c;
-}
-
-.chess-pro-eval {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  font-family: "SF Mono", "Fira Code", "Monaco", monospace;
-  font-size: 14px;
-}
-
-.chess-pro-eval-value {
   font-weight: 700;
-  font-size: 18px;
 }
 
-.chess-pro-eval-value.positive {
-  color: #81b64c;
+/* Tactical/Strategic Motifs */
+.chess-pro-motifs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
 }
 
-.chess-pro-eval-value.negative {
-  color: #ef4444;
+.chess-pro-chip {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(129, 182, 76, 0.14);
+  color: #bef264;
+  border: 1px solid rgba(129, 182, 76, 0.28);
 }
 
-.chess-pro-eval-value.mate {
-  color: #f59e0b;
-}
-
-.chess-pro-eval-label {
-  color: #71717a;
+/* Coach Explanation */
+.chess-pro-coach {
   font-size: 12px;
-  font-family: inherit;
+  color: #d4d4d8;
+  line-height: 1.45;
+  padding: 0 2px;
 }
 
+/* Principal Variation */
+.chess-pro-pv {
+  font-size: 11.5px;
+  color: #a1a1aa;
+  font-family: "SF Mono", "Fira Code", Consolas, monospace;
+  background: #202024;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid #2c2c32;
+  word-break: break-word;
+}
+
+.chess-pro-pv-label {
+  color: #71717a;
+  font-family: inherit;
+  font-weight: 600;
+}
+
+/* Threat Alert */
+.chess-pro-threat {
+  font-size: 11.5px;
+  color: #fecaca;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.34);
+  padding: 6px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.chess-pro-threat strong {
+  color: #f87171;
+}
+
+/* Top 3 Candidates */
+.chess-pro-candidates {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chess-pro-cands-title {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.45px;
+  color: #71717a;
+  font-weight: 600;
+}
+
+.chess-pro-cand-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: #202024;
+  border: 1px solid #2b2b31;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.chess-pro-cand-row:hover {
+  background: #292930;
+  border-color: #3f3f46;
+}
+
+.chess-pro-cand-move {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #f4f4f5;
+  font-weight: 500;
+}
+
+.chess-pro-cand-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.chess-pro-cand-dot.rank-1 { background: #81b64c; }
+.chess-pro-cand-dot.rank-2 { background: #38bdf8; }
+.chess-pro-cand-dot.rank-3 { background: #fbbf24; }
+
+.chess-pro-cand-eval {
+  font-family: "SF Mono", "Fira Code", Consolas, monospace;
+  font-size: 11px;
+  color: #a1a1aa;
+}
+
+/* Actions */
 .chess-pro-actions {
   display: flex;
   gap: 8px;
-  padding-top: 8px;
+  padding-top: 6px;
   border-top: 1px solid #27272a;
 }
 
@@ -202,16 +326,12 @@
   background: #27272a;
   border: 1px solid #3f3f46;
   color: #e4e4e7;
-  padding: 8px 12px;
+  padding: 7px 10px;
   border-radius: 8px;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
-  transition: all 0.15s ease;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 
 .chess-pro-btn:hover {
@@ -230,20 +350,7 @@
   border-color: #93c85c;
 }
 
-.chess-pro-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.chess-pro-error {
-  background: rgba(239, 68, 68, 0.1);
-  border: 1px solid rgba(239, 68, 68, 0.3);
-  color: #fca5a5;
-  padding: 10px 12px;
-  border-radius: 8px;
-  font-size: 12px;
-}
-
+/* SVG Arrow Layer */
 #chess-pro-arrow-layer {
   position: absolute;
   top: 0;
@@ -255,27 +362,14 @@
   overflow: visible;
 }
 
-#chess-pro-arrow-layer svg {
-  width: 100%;
-  height: 100%;
-  overflow: visible;
-}
-
-.chess-pro-arrow {
-  stroke: rgba(129, 182, 76, 0.85);
-  stroke-width: 4;
-  fill: none;
-  filter: drop-shadow(0 0 3px rgba(129, 182, 76, 0.5));
-}
-
-.chess-pro-arrow-head {
-  fill: rgba(129, 182, 76, 0.85);
-}
-
 @media (prefers-reduced-motion: reduce) {
   #chess-pro-overlay,
   #chess-pro-minimize,
-  .chess-pro-btn {
+  .chess-pro-btn,
+  .chess-pro-evalbar-white,
+  .chess-pro-wdl-win,
+  .chess-pro-wdl-draw,
+  .chess-pro-wdl-loss {
     transition: none;
   }
 }

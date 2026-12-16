@@ -1,13 +1,24 @@
 {
   "manifest_version": 3,
   "name": "Chess Pro Assistant",
-  "version": "1.0.0",
-  "description": "Real-time chess analysis with Stockfish and AI explanations for Chess.com and Lichess.org",
+  "version": "2.0.0",
+  "description": "Análise profissional de xadrez com Stockfish MultiPV, WDL, linha principal, motivos táticos e suporte a servidor remoto.",
   "permissions": ["storage"],
   "host_permissions": [
     "http://127.0.0.1:8000/*",
     "http://localhost:8000/*"
   ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Chess Pro Assistant"
+  },
   "content_scripts": [
     {
       "matches": ["*://www.chess.com/*", "*://lichess.org/*"],

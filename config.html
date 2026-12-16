@@ -6,17 +6,21 @@
 <style>
   * { box-sizing:border-box; margin:0; padding:0; }
   body { font-family:'Segoe UI',system-ui,sans-serif; background:#18181b; color:#e4e4e7; min-height:100vh; padding:24px; }
-  .container { max-width:560px; margin:0 auto; }
+  .container { max-width:580px; margin:0 auto; }
   h1 { font-size:1.7rem; margin-bottom:6px; }
   .sub { color:#a1a1aa; margin-bottom:22px; line-height:1.5; }
   .grupo { margin-bottom:14px; }
   label { display:block; margin-bottom:5px; font-size:.9rem; }
   input, select { width:100%; padding:11px; background:#222226; border:1px solid #3f3f46; border-radius:8px; color:#fafafa; font-size:.95rem; }
   input:focus, select:focus { outline:2px solid #81b64c; border-color:#81b64c; }
-  .dica { font-size:.8rem; color:#71717a; margin-top:4px; }
+  .dica { font-size:.8rem; color:#71717a; margin-top:4px; line-height:1.45; }
   details { margin-top:16px; background:#202024; border:1px solid #2e2e33; border-radius:8px; padding:12px 14px; }
-  summary { cursor:pointer; font-size:.9rem; color:#a1a1aa; }
+  summary { cursor:pointer; font-size:.9rem; color:#a1a1aa; font-weight:600; }
   details .grupo { margin-top:12px; }
+  code { background:#18181b; padding:2px 6px; border-radius:4px; color:#a7d97b; font-size:.82rem; }
+  .remote-guide { margin-top:10px; font-size:.84rem; color:#d4d4d8; line-height:1.55; }
+  .remote-guide ol { padding-left:18px; margin-top:6px; }
+  .remote-guide li { margin-bottom:6px; }
   button { width:100%; padding:13px; background:#81b64c; color:#18181b; border:none; border-radius:8px; font-size:1rem; font-weight:700; cursor:pointer; margin-top:20px; }
   button:hover { background:#93c85c; }
   button:disabled { opacity:.55; cursor:default; }
@@ -28,11 +32,11 @@
 </head>
 <body>
 <div class="container">
-  <h1>Chess Pro Assistant</h1>
-  <p class="sub">Cole sua chave da IA (opcional), clique em <b>Salvar</b> e pronto. O Stockfish é detectado automaticamente — você não precisa digitar nenhum caminho.</p>
+  <h1>Chess Pro Assistant v2.0</h1>
+  <p class="sub">Cole sua chave da IA (opcional), ajuste as opções e clique em <b>Salvar</b>. O Stockfish roda com análise MultiPV (Top 3), WDL, linha principal e detecção de ameaças automaticamente.</p>
   <form id="form">
     <div class="grupo">
-      <label for="preset">Provedor da IA</label>
+      <label for="preset">Provedor da IA (explicações de treinador)</label>
       <select id="preset">
         <option value="openrouter">OpenRouter (grátis disponível)</option>
         <option value="deepseek">DeepSeek</option>
@@ -43,11 +47,28 @@
     </div>
     <div class="grupo">
       <label for="apiKey">Chave da IA (opcional)</label>
-      <input type="password" id="apiKey" placeholder="Cole sua chave aqui - ou deixe vazio" autocomplete="off">
-      <div class="dica">Sem chave o assistente funciona igual, formatando o lance localmente. Pegue uma chave grátis em <a href="https://openrouter.ai/keys" target="_blank" style="color:#81b64c">openrouter.ai/keys</a>.</div>
+      <input type="password" id="apiKey" placeholder="Cole sua chave aqui - ou deixe vazio para explicação local" autocomplete="off">
+      <div class="dica" id="aiKeyHint">Sem chave o assistente funciona igual, gerando explicações táticas localmente. Chave grátis em <a href="https://openrouter.ai/keys" target="_blank" style="color:#81b64c">openrouter.ai/keys</a>.</div>
     </div>
+
+    <details id="remoto">
+      <summary>Acesso remoto (usar seu servidor de qualquer lugar)</summary>
+      <div class="grupo">
+        <label for="accessToken">Token de acesso remoto (X-API-Key, opcional)</label>
+        <input type="password" id="accessToken" placeholder="Ex: uma senha forte sua (deixe vazio se usar só neste PC)" autocomplete="off">
+        <div class="dica" id="tokenHint">Se você expor o servidor pela internet (Cloudflare Tunnel ou Tailscale), defina um token aqui e cole o mesmo token no ícone da extensão.</div>
+      </div>
+      <div class="remote-guide">
+        <b>Como usar de outro PC enquanto este fica ligado:</b>
+        <ol>
+          <li><b>Opção 1 (mais privada — Tailscale):</b> instale o Tailscale nos dois PCs e rode <code>tailscale serve 8000</code> aqui. Cole a URL <code>https://...ts.net</code> no popup da extensão.</li>
+          <li><b>Opção 2 (sem instalar nada no outro PC — Cloudflare Tunnel):</b> defina um Token acima, salve e rode <code>cloudflared tunnel --url http://127.0.0.1:8000</code> neste PC. Cole a URL <code>https://...trycloudflare.com</code> e o Token no popup da extensão.</li>
+        </ol>
+      </div>
+    </details>
+
     <details id="avancado">
-      <summary>Opções avançadas (não precisa mexer)</summary>
+      <summary>Opções avançadas do Stockfish e IA</summary>
       <div class="grupo">
         <label for="aiBaseUrl">URL da API</label>
         <input type="text" id="aiBaseUrl" value="https://openrouter.ai/api/v1">
@@ -61,7 +82,7 @@
         <input type="text" id="stockfishPath" placeholder="Deixe vazio: detectado sozinho">
       </div>
       <div class="grupo">
-        <label for="stockfishTime">Tempo por lance (segundos)</label>
+        <label for="stockfishTime">Tempo por análise (segundos)</label>
         <input type="number" id="stockfishTime" value="1.5" step="0.1" min="0.1">
       </div>
       <div class="grupo">
@@ -69,11 +90,13 @@
         <input type="number" id="skillLevel" value="20" min="0" max="20">
       </div>
     </details>
+
     <button type="submit" id="btnSalvar">Salvar e pronto</button>
     <div id="status" class="status"></div>
   </form>
 </div>
 <script>
+  var KEEP_SENTINEL = '__KEEP__';
   var PRESETS = {
     openrouter: { url: 'https://openrouter.ai/api/v1', model: 'openrouter/free' },
     deepseek:   { url: 'https://api.deepseek.com/v1',   model: 'deepseek-chat' },
@@ -84,6 +107,9 @@
   var form = document.getElementById('form');
   var presetEl = document.getElementById('preset');
   var apiKeyEl = document.getElementById('apiKey');
+  var accessTokenEl = document.getElementById('accessToken');
+  var aiKeyHint = document.getElementById('aiKeyHint');
+  var tokenHint = document.getElementById('tokenHint');
   var urlEl = document.getElementById('aiBaseUrl');
   var modelEl = document.getElementById('model');
   var sfPathEl = document.getElementById('stockfishPath');
@@ -91,49 +117,87 @@
   var skillEl = document.getElementById('skillLevel');
   var statusEl = document.getElementById('status');
   var btnEl = document.getElementById('btnSalvar');
+
+  var hasSavedAiKey = false;
+  var hasSavedToken = false;
+
   presetEl.addEventListener('change', function(){
     var p = PRESETS[presetEl.value];
     if (p) { urlEl.value = p.url; modelEl.value = p.model; }
+    if (presetEl.value === 'sem_ia') {
+      apiKeyEl.value = '';
+      hasSavedAiKey = false;
+    }
   });
-  function mostrar(classe, html) { statusEl.className = 'status ' + classe; statusEl.innerHTML = html; }
-  try {
-    var salvo = JSON.parse(localStorage.getItem('chessProConfig') || '{}');
-    if (salvo.ai_api_key) apiKeyEl.value = salvo.ai_api_key;
-    if (salvo.ai_base_url) urlEl.value = salvo.ai_base_url;
-    if (salvo.ai_model) modelEl.value = salvo.ai_model;
-    if (salvo.stockfish_path) sfPathEl.value = salvo.stockfish_path;
-    if (typeof salvo.stockfish_time_limit === 'number') sfTimeEl.value = salvo.stockfish_time_limit;
-    if (typeof salvo.stockfish_skill_level === 'number') skillEl.value = salvo.stockfish_skill_level;
-  } catch (e) {}
+
+  function mostrar(classe, textLines) {
+    statusEl.className = 'status ' + classe;
+    statusEl.textContent = '';
+    textLines.forEach(function(line, idx){
+      if (idx > 0) statusEl.appendChild(document.createElement('br'));
+      statusEl.appendChild(document.createTextNode(line));
+    });
+  }
+
   fetch('/config').then(function(r){ return r.json(); }).then(function(cfg){
     if (cfg.ai_base_url) urlEl.value = cfg.ai_base_url;
     if (cfg.ai_model) modelEl.value = cfg.ai_model;
     if (typeof cfg.stockfish_time_limit === 'number') sfTimeEl.value = cfg.stockfish_time_limit;
     if (typeof cfg.stockfish_skill_level === 'number') skillEl.value = cfg.stockfish_skill_level;
     if (cfg.stockfish_path) sfPathEl.placeholder = 'Auto: ' + cfg.stockfish_path;
+    if (cfg.ai_api_key_masked) {
+      hasSavedAiKey = true;
+      apiKeyEl.placeholder = 'Chave salva (' + cfg.ai_api_key_masked + ') — deixe vazio para manter';
+      aiKeyHint.textContent = 'Já existe uma chave salva no backend/.env. Deixe vazio para mantê-la ou escolha "Sem IA" para limpar.';
+    }
+    if (cfg.api_access_token_masked) {
+      hasSavedToken = true;
+      accessTokenEl.placeholder = 'Token salvo (' + cfg.api_access_token_masked + ') — deixe vazio para manter';
+      tokenHint.textContent = 'Proteção remota ATIVA (' + cfg.api_access_token_masked + '). Deixe vazio para manter o token atual.';
+    }
   }).catch(function(){});
+
   form.addEventListener('submit', function(ev){
     ev.preventDefault();
+    var parsedSkill = parseInt(skillEl.value, 10);
+    var skillVal = isNaN(parsedSkill) ? 20 : Math.max(0, Math.min(20, parsedSkill));
+
+    var rawAiKey = apiKeyEl.value.trim();
+    var aiKeyPayload = rawAiKey;
+    if (!rawAiKey && hasSavedAiKey && presetEl.value !== 'sem_ia') {
+      aiKeyPayload = KEEP_SENTINEL;
+    }
+
+    var rawToken = accessTokenEl.value.trim();
+    var tokenPayload = (!rawToken && hasSavedToken) ? KEEP_SENTINEL : rawToken;
+
     var dados = {
-      ai_api_key: apiKeyEl.value.trim(),
+      ai_api_key: aiKeyPayload,
       ai_base_url: urlEl.value.trim(),
       ai_model: modelEl.value.trim(),
       stockfish_path: sfPathEl.value.trim(),
       stockfish_time_limit: parseFloat(sfTimeEl.value) || 1.5,
-      stockfish_skill_level: parseInt(skillEl.value, 10) || 20
+      stockfish_skill_level: skillVal,
+      api_access_token: tokenPayload
     };
+
     btnEl.disabled = true; btnEl.textContent = 'Salvando...';
     fetch('/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(dados) })
       .then(function(r){ return r.json(); }).then(function(res){
-        try { localStorage.setItem('chessProConfig', JSON.stringify(dados)); } catch(e) {}
         if (res.status === 'ok') {
-          mostrar('ok', '<b>Pronto, configuração salva!</b><br>' +
-            (res.engine_ready ? 'Stockfish encontrado e ligado automaticamente.' : 'Aviso: Stockfish não encontrado — rode o <b>iniciar.bat</b> pela primeira vez para baixá-lo.') +
-            '<br>Agora abra o Chess.com ou o Lichess e jogue: a seta verde aparece na sua vez.');
-        } else { mostrar('erro', '<b>Falha ao salvar.</b> Tente de novo ou confirme que o servidor está ligado.'); }
+          mostrar('ok', [
+            'Pronto, configuração salva em backend/.env!',
+            res.engine_ready ? 'Stockfish pronto com análise MultiPV + WDL + ameaças.' : 'Aviso: Stockfish não encontrado — rode o iniciar.bat pela primeira vez.',
+            res.auth_required ? 'Proteção por Token remoto ATIVA (configure o mesmo token no ícone da extensão).' : 'Modo local sem token ativo.'
+          ]);
+        } else {
+          mostrar('erro', ['Falha ao salvar: ' + (res.message || 'verifique se o servidor está ligado.')]);
+        }
       }).catch(function(){
-        mostrar('erro', '<b>Servidor não respondeu.</b> Rode o <b>iniciar.bat</b> e abra esta página pela janela que ele abre.');
-      }).then(function(){ btnEl.disabled = false; btnEl.textContent = 'Salvar e pronto'; });
+        mostrar('erro', ['Servidor não respondeu. Rode o iniciar.bat e tente novamente.']);
+      }).then(function(){
+        btnEl.disabled = false; btnEl.textContent = 'Salvar e pronto';
+      });
   });
 </script>
 </body>
