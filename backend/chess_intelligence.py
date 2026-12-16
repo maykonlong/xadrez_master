@@ -8,6 +8,7 @@ Provides:
   - 7-piece Syzygy Endgame Tablebase lookup (Lichess public API with instant offline fallback)
 """
 import json
+import re
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
@@ -650,4 +651,221 @@ def compute_adaptive_time(board: chess.Board, base_time: float) -> float:
     if board.is_check() or capture_count >= 3:
         return round(min(base_time * 1.3, base_time + 0.9), 2)
     return base_time
+
+
+# ---------------------------------------------------------------------------
+# Tactical Map: Hanging Pieces & Contested / Control Heatmap
+# ---------------------------------------------------------------------------
+def compute_tactical_map(board: chess.Board) -> Dict[str, Any]:
+    """
+    Identify undefended attacked pieces (hanging pieces) and heavily contested squares.
+    Fast (<1ms) pure python-chess calculation for visual tactical study overlays.
+    """
+    hanging_white: List[str] = []
+    hanging_black: List[str] = []
+    white_control: List[str] = []
+    black_control: List[str] = []
+    contested: List[str] = []
+
+    for sq in chess.SQUARES:
+        sq_name = chess.square_name(sq)
+        w_att = len(board.attackers(chess.WHITE, sq))
+        b_att = len(board.attackers(chess.BLACK, sq))
+
+        piece = board.piece_at(sq)
+        if piece is not None and piece.piece_type != chess.KING:
+            if piece.color == chess.WHITE and b_att > 0 and w_att == 0:
+                hanging_white.append(sq_name)
+            elif piece.color == chess.BLACK and w_att > 0 and b_att == 0:
+                hanging_black.append(sq_name)
+
+        if w_att > 0 and b_att > 0:
+            contested.append(sq_name)
+        elif w_att >= 2 and b_att == 0:
+            white_control.append(sq_name)
+        elif b_att >= 2 and w_att == 0:
+            black_control.append(sq_name)
+
+    return {
+        "hanging_white": hanging_white,
+        "hanging_black": hanging_black,
+        "contested": contested,
+        "white_control": white_control,
+        "black_control": black_control,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Repetition History & Move Stack Reconstruction
+# ---------------------------------------------------------------------------
+def _position_key(fen: str) -> str:
+    parts = (fen or "").strip().split()
+    return " ".join(parts[:4]) if len(parts) >= 4 else (fen or "").strip()
+
+
+def attach_history_to_board(
+    board: chess.Board,
+    recent_fens: Optional[List[str]] = None,
+    moves_uci: Optional[List[str]] = None,
+) -> Tuple[chess.Board, Dict[str, Any]]:
+    """
+    If a valid UCI move list leads to `board`, rebuild a board with full move stack
+    so Stockfish natively respects 3-fold repetition & 50-move rules.
+    Also counts prior occurrences in `recent_fens` to flag repetition risk.
+    """
+    target_key = _position_key(board.fen())
+    rep_count = 0
+    if recent_fens:
+        for f in recent_fens[-30:]:
+            if _position_key(f) == target_key:
+                rep_count += 1
+        if rep_count == 0:
+            rep_count = 1
+    else:
+        rep_count = 1
+
+    rebuilt = board
+    if moves_uci:
+        try:
+            sim = chess.Board()
+            for u in moves_uci[:300]:
+                mv = chess.Move.from_uci(u.strip())
+                if mv not in sim.legal_moves:
+                    sim = None
+                    break
+                sim.push(mv)
+            if sim is not None and _position_key(sim.fen()) == target_key:
+                rebuilt = sim
+                if sim.is_repetition(3):
+                    rep_count = max(rep_count, 3)
+                elif sim.is_repetition(2):
+                    rep_count = max(rep_count, 2)
+        except Exception:
+            rebuilt = board
+
+    warning = ""
+    if rep_count >= 3:
+        warning = "Atenção: posição repetida 3× (empate por repetição disponível)."
+    elif rep_count == 2:
+        warning = "Posição já ocorreu 2× — cuidado com empate por 3ª repetição."
+
+    return rebuilt, {
+        "repetition_count": rep_count,
+        "repetition_warning": warning,
+        "has_full_history": rebuilt is not board,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Public Recent Games Importer (Chess.com & Lichess Official Public APIs)
+# ---------------------------------------------------------------------------
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9_-]{2,40}$")
+
+
+def fetch_public_games(platform: str, username: str, limit: int = 10, timeout: float = 6.0) -> List[Dict[str, Any]]:
+    """
+    Fetch up to `limit` recent completed games with PGN from Chess.com or Lichess public APIs.
+    """
+    user = (username or "").strip()
+    if not _USERNAME_RE.match(user):
+        raise ValueError("Nome de usuário inválido (use apenas letras, números, _ ou -).")
+
+    plat = (platform or "").strip().lower()
+    max_games = max(1, min(20, int(limit)))
+
+    if plat in ("chesscom", "chess.com", "chess"):
+        return _fetch_chesscom_games(user.lower(), max_games, timeout)
+    if plat in ("lichess", "lichess.org"):
+        return _fetch_lichess_games(user, max_games, timeout)
+    raise ValueError("Plataforma inválida. Use 'chesscom' ou 'lichess'.")
+
+
+def _fetch_chesscom_games(username: str, limit: int, timeout: float) -> List[Dict[str, Any]]:
+    headers = {"User-Agent": "ChessProAssistant/4.0 (local-study-app)"}
+    arch_url = f"https://api.chess.com/pub/player/{urllib.parse.quote(username)}/games/archives"
+    req = urllib.request.Request(arch_url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        archives = json.loads(resp.read().decode("utf-8")).get("archives") or []
+
+    if not archives:
+        return []
+
+    collected: List[Dict[str, Any]] = []
+    for month_url in reversed(archives[-2:]):
+        req_m = urllib.request.Request(month_url, headers=headers)
+        with urllib.request.urlopen(req_m, timeout=timeout) as resp_m:
+            games = json.loads(resp_m.read().decode("utf-8")).get("games") or []
+        for g in reversed(games):
+            pgn = g.get("pgn")
+            if not pgn:
+                continue
+            w = g.get("white") or {}
+            b = g.get("black") or {}
+            collected.append(
+                {
+                    "id": g.get("uuid") or g.get("url") or str(len(collected)),
+                    "platform": "chesscom",
+                    "white": f"{w.get('username', '?')} ({w.get('rating', '?')})",
+                    "black": f"{b.get('username', '?')} ({b.get('rating', '?')})",
+                    "result": f"{w.get('result', '')} / {b.get('result', '')}",
+                    "time_class": g.get("time_class", ""),
+                    "url": g.get("url", ""),
+                    "pgn": pgn,
+                }
+            )
+            if len(collected) >= limit:
+                return collected
+    return collected
+
+
+def _fetch_lichess_games(username: str, limit: int, timeout: float) -> List[Dict[str, Any]]:
+    url = (
+        f"https://lichess.org/api/games/user/{urllib.parse.quote(username)}"
+        f"?max={limit}&pgnInJson=true&opening=true&clocks=false&evals=false"
+    )
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/x-ndjson",
+            "User-Agent": "ChessProAssistant/4.0",
+        },
+    )
+    collected: List[Dict[str, Any]] = []
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if not line:
+                continue
+            try:
+                g = json.loads(line)
+            except Exception:
+                continue
+            pgn = g.get("pgn")
+            if not pgn:
+                continue
+            players = g.get("players") or {}
+            pw = players.get("white") or {}
+            pb = players.get("black") or {}
+            w_name = (pw.get("user") or {}).get("name") or "Brancas"
+            b_name = (pb.get("user") or {}).get("name") or "Pretas"
+            winner = g.get("winner")
+            res_str = "1-0" if winner == "white" else ("0-1" if winner == "black" else "½-½")
+            op_name = (g.get("opening") or {}).get("name") or ""
+            collected.append(
+                {
+                    "id": g.get("id", str(len(collected))),
+                    "platform": "lichess",
+                    "white": f"{w_name} ({pw.get('rating', '?')})",
+                    "black": f"{b_name} ({pb.get('rating', '?')})",
+                    "result": res_str,
+                    "time_class": g.get("speed", ""),
+                    "opening": op_name,
+                    "url": f"https://lichess.org/{g.get('id', '')}",
+                    "pgn": pgn,
+                }
+            )
+            if len(collected) >= limit:
+                break
+    return collected
+
 

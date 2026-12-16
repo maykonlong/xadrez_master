@@ -27,6 +27,75 @@
   max-height: 44px;
 }
 
+#chess-pro-overlay.mini-pill {
+  width: 310px;
+  max-height: 82px;
+}
+
+.chess-pro-mini-bar {
+  padding: 6px 12px 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #bef264;
+  font-family: "SF Mono", "Fira Code", Consolas, monospace;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chess-pro-icon-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: #a1a1aa;
+  font-size: 11px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.chess-pro-icon-btn:hover,
+.chess-pro-icon-btn.active {
+  background: #27272a;
+  border-color: #3f3f46;
+  color: #fafafa;
+}
+
+.chess-pro-mirror-box {
+  background: #141417;
+  border: 1px solid #2e2e36;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 11px;
+}
+
+.chess-pro-mirror-meta {
+  color: #a7d97b;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.chess-pro-mirror-grid {
+  font-family: Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.25;
+  color: #fafafa;
+  margin: 4px 0;
+  letter-spacing: 1px;
+}
+
+.chess-pro-mirror-fen {
+  font-family: Consolas, monospace;
+  font-size: 10px;
+  color: #71717a;
+  word-break: break-all;
+}
+
+.chess-pro-ctx-pill.rep {
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.15);
+}
+
 #chess-pro-header {
   display: flex;
   align-items: center;

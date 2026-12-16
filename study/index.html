@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Chess Pro v4.0 — Academia & Estúdio Local de Xadrez</title>
+<link rel="stylesheet" href="/study-assets/study.css">
+</head>
+<body>
+  <div class="topbar">
+    <h1>♟ Chess Pro v4.0 — Academia & Estúdio Local</h1>
+    <div class="topbar-right">
+      <button id="btnMute" type="button" title="Ativar/Desativar sons">🔊 Som ON</button>
+      <a href="/">← Configurações</a>
+    </div>
+  </div>
+
+  <div class="layout">
+    <div>
+      <div class="board-stage">
+        <div class="v-eval-bar" title="Barra de avaliação (Brancas vs Pretas)">
+          <span class="v-eval-label top" id="vEvalTop"></span>
+          <div class="v-eval-white" id="vEvalWhite"></div>
+          <span class="v-eval-label bot" id="vEvalBot">0.0</span>
+        </div>
+        <div class="board-wrap" id="boardWrap">
+          <div class="board" id="board"></div>
+          <svg id="arrowSvg" viewBox="0 0 100 100" preserveAspectRatio="none"></svg>
+        </div>
+      </div>
+
+      <div class="controls">
+        <button id="btnAnalyze" class="primary" type="button">Analisar (Ao Vivo)</button>
+        <button id="btnGm" class="gold" type="button" title="Modo Super-GM: 100% CPU focado no #1">GM</button>
+        <button id="btnHeatmap" class="danger" type="button" title="Destacar peças penduradas e casas disputadas">Mapa Tático</button>
+        <button id="btnFlip" type="button">Inverter</button>
+        <button id="btnTurn" type="button">Vez: Brancas</button>
+        <button id="btnUndo" type="button">Desfazer</button>
+        <button id="btnReset" type="button">Início</button>
+      </div>
+
+      <div class="nav-bar" id="pgnNavBar" style="display:none;">
+        <button id="btnFirst" type="button">⏮ Início</button>
+        <button id="btnPrev" type="button">◀ Anterior</button>
+        <button id="btnNext" type="button">Próximo ▶</button>
+        <button id="btnLast" type="button">Fim ⏭</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="analyze" type="button">Análise</button>
+        <button class="tab-btn" data-tab="pgn" type="button">PGN / Revisão</button>
+        <button class="tab-btn" data-tab="bot" type="button">Jogar vs Bot</button>
+        <button class="tab-btn" data-tab="editor" type="button">Editor</button>
+      </div>
+
+      <!-- TAB 1: Live Streaming Analysis -->
+      <div id="tab-analyze" class="tab-pane active">
+        <div class="row">
+          <input id="fenInput" type="text" placeholder="Cole uma FEN aqui...">
+          <button id="btnLoadFen" type="button">Carregar</button>
+        </div>
+        <div class="pills" id="ctxPills"></div>
+        <div id="wdlSection" style="display:none">
+          <div class="wdl-bar">
+            <div class="wdl-w" id="wdlW"></div>
+            <div class="wdl-d" id="wdlD"></div>
+            <div class="wdl-l" id="wdlL"></div>
+          </div>
+          <div class="wdl-labels"><span id="wdlWTxt"></span><span id="wdlDTxt"></span><span id="wdlLTxt"></span></div>
+        </div>
+        <div class="alert-box amber" id="reviewNote"></div>
+        <div class="alert-box green" id="puzzleBanner"></div>
+        <div class="move-box" id="moveBox">Arraste ou clique nas peças, ou clique em Analisar (Ao Vivo).</div>
+        <div class="pills" id="motifPills"></div>
+        <div class="coach" id="coachBox"></div>
+        <div class="pv-box" id="pvBox" style="display:none" title="Passe o mouse para ver a sequência numerada no tabuleiro"></div>
+        <div class="alert-box red" id="threatBox"></div>
+        <div class="cands" id="candsBox"></div>
+      </div>
+
+      <!-- TAB 2: PGN Import, Chess.com/Lichess Fetch, Review, Mistake Puzzles, Export -->
+      <div id="tab-pgn" class="tab-pane">
+        <div class="box-card">
+          <div style="font-size:.82rem;font-weight:600;color:#fafafa;">Importar últimas partidas (Chess.com / Lichess)</div>
+          <div class="row">
+            <select id="importPlatform" style="width:130px;flex-shrink:0;">
+              <option value="chesscom">Chess.com</option>
+              <option value="lichess">Lichess</option>
+            </select>
+            <input id="importUser" type="text" placeholder="Seu username...">
+            <button id="btnFetchGames" type="button" style="flex-shrink:0;">Buscar</button>
+          </div>
+          <div id="importedGames" class="games-list" style="display:none;"></div>
+        </div>
+
+        <textarea id="pgnInput" placeholder="Ou cole o PGN completo aqui (ex: 1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 ...)"></textarea>
+        <div class="row">
+          <button id="btnLoadPgn" type="button" style="flex:1;">Carregar PGN</button>
+          <button id="btnReviewPgn" class="primary" type="button" style="flex:1.4;">Revisar partida (Stockfish)</button>
+        </div>
+
+        <div id="reviewStats" style="display:none;flex-direction:column;gap:8px;">
+          <div class="acc-grid">
+            <div class="acc-card">
+              <span style="font-size:.78rem;color:#d4d4d8;" id="whiteLabel">Brancas</span>
+              <span class="acc-val" id="whiteAcc">—%</span>
+              <span class="acc-meta" id="whiteCounts"></span>
+            </div>
+            <div class="acc-card">
+              <span style="font-size:.78rem;color:#d4d4d8;" id="blackLabel">Pretas</span>
+              <span class="acc-val" id="blackAcc">—%</span>
+              <span class="acc-meta" id="blackCounts"></span>
+            </div>
+          </div>
+          <div class="graph-box" title="Clique em qualquer ponto para pular para o lance">
+            <svg id="evalGraph" viewBox="0 0 400 100" preserveAspectRatio="none"></svg>
+          </div>
+          <div class="row">
+            <button id="btnStartPuzzles" class="gold" type="button" style="flex:1;">Treinar meus erros (Puzzles)</button>
+            <button id="btnExportPgn" type="button" style="flex:1;">Baixar PGN anotado</button>
+          </div>
+        </div>
+
+        <div id="puzzleBox" class="box-card" style="display:none;">
+          <div style="font-size:.86rem;font-weight:700;color:#fcd34d;" id="puzzleTitle">Puzzle de Erro</div>
+          <div style="font-size:.82rem;color:#d4d4d8;" id="puzzlePrompt"></div>
+          <div class="row">
+            <button id="btnPuzzleHint" type="button" style="flex:1;">Dica</button>
+            <button id="btnPuzzleSkip" type="button" style="flex:1;">Próximo erro</button>
+            <button id="btnPuzzleExit" type="button" style="flex:1;">Sair</button>
+          </div>
+        </div>
+
+        <div id="moveList" class="move-list" style="display:none;"></div>
+      </div>
+
+      <!-- TAB 3: Play vs Stockfish Bot (ELO + Live Coach + Takeback) -->
+      <div id="tab-bot" class="tab-pane">
+        <div class="box-card">
+          <div style="font-size:.88rem;font-weight:700;color:#fafafa;">Treinar contra o Stockfish (por ELO)</div>
+          <div class="row">
+            <label style="font-size:.82rem;width:110px;">Força (ELO):</label>
+            <input id="botElo" type="range" min="800" max="3200" step="100" value="1500" style="flex:1;accent-color:#81b64c;">
+            <span id="botEloVal" style="font-family:monospace;font-weight:700;color:#81b64c;width:46px;text-align:right;">1500</span>
+          </div>
+          <div class="row">
+            <label style="font-size:.82rem;width:110px;">Jogar de:</label>
+            <select id="botPlayerColor">
+              <option value="w">Brancas (eu começo)</option>
+              <option value="b">Pretas (Bot começa)</option>
+            </select>
+          </div>
+          <label style="display:flex;align-items:center;gap:8px;font-size:.82rem;cursor:pointer;">
+            <input type="checkbox" id="botLiveCoach" checked style="width:15px;height:15px;accent-color:#81b64c;">
+            Treinador ao Vivo (avisa na hora se eu cometer erro e libera Takeback)
+          </label>
+          <div class="row">
+            <button id="btnStartBot" class="primary" type="button" style="flex:1;">Iniciar partida vs Bot</button>
+            <button id="btnStopBot" type="button" style="flex:1;">Encerrar Bot</button>
+          </div>
+        </div>
+        <div class="alert-box amber" id="botCoachAlert"></div>
+        <div class="row" id="botTakebackRow" style="display:none;">
+          <button id="btnTakeback" class="gold" type="button" style="flex:1;">↩ Takeback (voltar meu lance e tentar de novo)</button>
+        </div>
+        <div class="move-box" id="botStatus">Configure o ELO e clique em Iniciar partida vs Bot.</div>
+      </div>
+
+      <!-- TAB 4: Board Position Editor -->
+      <div id="tab-editor" class="tab-pane">
+        <div class="box-card">
+          <div style="font-size:.84rem;font-weight:700;color:#fafafa;">Editor de Posição</div>
+          <div class="hint">Selecione uma peça abaixo (ou Borracha) e clique nas casas do tabuleiro para montar qualquer posição. Clique em "Modo Mover" para voltar a mover peças.</div>
+          <div class="palette" id="editorPalette"></div>
+          <div class="row">
+            <button id="btnEditorMoveMode" class="primary" type="button" style="flex:1;">Modo Mover Peças</button>
+            <button id="btnEditorClear" type="button" style="flex:1;">Limpar Tabuleiro</button>
+            <button id="btnEditorCopyFen" type="button" style="flex:1;">Copiar FEN</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/study-assets/sounds.js"></script>
+  <script src="/study-assets/study.js"></script>
+</body>
+</html>

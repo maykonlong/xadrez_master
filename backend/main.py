@@ -8,6 +8,7 @@ Chess Pro Assistant v3.0 - FastAPI Backend Server (Super-GM Pro Edition)
 """
 import os
 import io
+import json
 import hmac
 import math
 import time
@@ -21,7 +22,7 @@ from collections import OrderedDict
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse, StreamingResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 import chess
@@ -30,11 +31,14 @@ import chess.pgn
 
 from chess_intelligence import (
     PIECE_VALUES,
+    attach_history_to_board,
     compute_adaptive_time,
+    compute_tactical_map,
     detect_game_phase,
     detect_gm_motifs,
     detect_opening,
     detect_opponent_mistake,
+    fetch_public_games,
     query_masters_opening,
     query_syzygy_tablebase,
     san_to_pt_br,
@@ -48,6 +52,7 @@ BASE_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = BASE_DIR.parent
 ENV_PATH = BASE_DIR / ".env"
 CONFIG_HTML_PATH = PROJECT_DIR / "config.html"
+STUDY_DIR = PROJECT_DIR / "study"
 STUDY_HTML_PATH = PROJECT_DIR / "study.html"
 DEFAULT_STOCKFISH_PATH = str(PROJECT_DIR / "stockfish" / "stockfish" / "stockfish-windows-x86-64.exe")
 
@@ -185,6 +190,26 @@ class BestMoveRequest(BaseModel):
     include_threat: bool = Field(True, description="Whether to compute opponent's main threat")
     deep_mode: bool = Field(False, description="Super-GM maximum strength mode (100% CPU on #1)")
     prev_eval_cp: Optional[int] = Field(None, description="Previous White-POV centipawns for blunder detection")
+    recent_fens: List[str] = Field(default_factory=list, description="Recent FENs for 3-fold repetition awareness")
+    moves_uci: List[str] = Field(default_factory=list, description="Optional full UCI move list from game start")
+    include_tactical_map: bool = Field(False, description="Include hanging pieces & control heatmap")
+
+
+class TacticalMapRequest(BaseModel):
+    fen: str = Field(...)
+
+
+class BotMoveRequest(BaseModel):
+    fen: str = Field(..., description="Current FEN where the bot must play")
+    elo: int = Field(1500, ge=800, le=3200, description="Target bot Elo rating")
+    time_limit: float = Field(0.35, ge=0.08, le=2.0)
+    player_prev_fen: Optional[str] = Field(None, description="Optional FEN before player's move for Live Coach")
+    player_move_uci: Optional[str] = Field(None, description="Optional UCI move just played by player")
+
+
+class ExportPgnRequest(BaseModel):
+    headers: Dict[str, str] = Field(default_factory=dict)
+    plies: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class PonderRequest(BaseModel):
@@ -635,7 +660,7 @@ async def health():
     return JSONResponse(
         content={
             "status": "ok",
-            "version": "3.1.0",
+            "version": "4.0.0",
             "engine": "stockfish",
             "engine_ready": engine is not None,
             "threads": effective_threads(),
@@ -643,6 +668,7 @@ async def health():
             "syzygy_enabled": USE_SYZYGY_TB,
             "masters_enabled": USE_MASTERS_BOOK,
             "ponder_enabled": ENABLE_PONDER,
+            "streaming_enabled": True,
             "ai_available": _has_ai_key(),
             "auth_required": bool(API_ACCESS_TOKEN),
             "ux": _ux_payload(),
@@ -659,10 +685,31 @@ async def config_page():
 
 @app.get("/estudo")
 async def study_page():
-    """Serve the local interactive Study & PGN/FEN Analysis Board."""
+    """Serve the local interactive Grandmaster Study & PGN Review Studio."""
+    modular_index = STUDY_DIR / "index.html"
+    if modular_index.is_file():
+        return FileResponse(modular_index, media_type="text/html")
     if STUDY_HTML_PATH.is_file():
         return FileResponse(STUDY_HTML_PATH, media_type="text/html")
-    return JSONResponse(status_code=404, content={"status": "error", "message": "study.html não encontrado."})
+    return JSONResponse(status_code=404, content={"status": "error", "message": "Estúdio não encontrado."})
+
+
+_STUDY_ASSET_TYPES = {
+    "study.css": "text/css",
+    "study.js": "application/javascript",
+    "sounds.js": "application/javascript",
+}
+
+
+@app.get("/study-assets/{filename}")
+async def study_asset(filename: str):
+    media = _STUDY_ASSET_TYPES.get(filename)
+    if not media:
+        return JSONResponse(status_code=404, content={"status": "error", "message": "Asset não encontrado."})
+    path = STUDY_DIR / filename
+    if not path.is_file():
+        return JSONResponse(status_code=404, content={"status": "error", "message": "Asset ausente."})
+    return FileResponse(path, media_type=media)
 
 
 def _write_env_file() -> None:
@@ -1281,6 +1328,8 @@ async def best_move(body: BestMoveRequest, request: Request):
     if board.is_game_over():
         return JSONResponse(content=_error_wire("Fim", "**Fim de jogo** (partida já encerrada)"))
 
+    board, rep_info = attach_history_to_board(board, body.recent_fens, body.moves_uci)
+
     try:
         wire = await _compute_full_wire(
             board,
@@ -1289,13 +1338,463 @@ async def best_move(body: BestMoveRequest, request: Request):
             deep_mode=deep_mode,
             prev_eval_cp=body.prev_eval_cp,
         )
-        if wire.get("uci") != "N/A":
+        wire["repetition_count"] = rep_info["repetition_count"]
+        wire["repetition_warning"] = rep_info["repetition_warning"]
+        if body.include_tactical_map:
+            wire["tactical_map"] = compute_tactical_map(board)
+        if wire.get("uci") != "N/A" and not rep_info["has_full_history"]:
             _move_cache.set(raw_key, wire)
             _move_cache.set(norm_key, wire)
         return JSONResponse(content=wire)
     except Exception as exc:
         print(f"[ERROR] Stockfish analysis failed: {exc}")
         return JSONResponse(content=_error_wire("Error", f"**Erro** (análise falhou: {exc})"))
+
+
+def _sse_line(payload: Dict[str, Any]) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+@app.post("/best-move-stream")
+async def best_move_stream(body: BestMoveRequest, request: Request):
+    """
+    Progressive Live SSE Streaming:
+      - Emits fast 'partial' updates (~100ms, depth 10 -> 14 -> 17...) while Stockfish thinks
+      - Emits complete 'final' payload with Stage 2 #2/#3, WDL, threat, motifs & opening
+    """
+    if not _check_auth(request, allow_direct_loopback=False):
+        return JSONResponse(status_code=401, content=_error_wire("401", "**Acesso negado**"))
+
+    global _ponder_task
+    if _ponder_task and not _ponder_task.done():
+        _ponder_task.cancel()
+
+    fen = body.fen.strip()
+    deep_mode = bool(body.deep_mode)
+    multipv = 1 if deep_mode else max(1, min(5, body.multipv))
+
+    board = parse_fen_gracefully(fen)
+    if board is None:
+        return StreamingResponse(
+            iter([_sse_line({"type": "final", "data": _error_wire("N/A", "**Erro** (FEN inválida)")})]),
+            media_type="text/event-stream",
+        )
+    if not board.is_valid():
+        if board.status() == chess.STATUS_OPPOSITE_CHECK:
+            board.turn = not board.turn
+        if not board.is_valid():
+            return StreamingResponse(
+                iter([_sse_line({"type": "final", "data": _error_wire("N/A", "**Aguardando tabuleiro** (posição em transição)")})]),
+                media_type="text/event-stream",
+            )
+    if board.is_game_over():
+        return StreamingResponse(
+            iter([_sse_line({"type": "final", "data": _error_wire("Fim", "**Fim de jogo** (partida já encerrada)")})]),
+            media_type="text/event-stream",
+        )
+
+    board, rep_info = attach_history_to_board(board, body.recent_fens, body.moves_uci)
+    norm_key = _make_cache_key(board.fen(), multipv, body.include_threat, deep_mode)
+
+    async def event_gen():
+        # Instant cache hit (e.g. from Ponder!)
+        cached_norm = None if rep_info["has_full_history"] else _move_cache.get(norm_key)
+        if cached_norm:
+            out = dict(cached_norm)
+            out["repetition_count"] = rep_info["repetition_count"]
+            out["repetition_warning"] = rep_info["repetition_warning"]
+            if body.prev_eval_cp is not None and out.get("eval_cp") is not None:
+                out["opponent_mistake"] = detect_opponent_mistake(body.prev_eval_cp, out["eval_cp"], board.turn)
+            if body.include_tactical_map:
+                out["tactical_map"] = compute_tactical_map(board)
+            yield _sse_line({"type": "final", "data": out})
+            return
+
+        # Syzygy 7-piece tablebase instant hit
+        if USE_SYZYGY_TB and len(board.piece_map()) <= 7 and board.castling_rights == 0:
+            wire_tb = await _compute_full_wire(board, multipv, body.include_threat, deep_mode, body.prev_eval_cp)
+            wire_tb["repetition_count"] = rep_info["repetition_count"]
+            wire_tb["repetition_warning"] = rep_info["repetition_warning"]
+            if body.include_tactical_map:
+                wire_tb["tactical_map"] = compute_tactical_map(board)
+            yield _sse_line({"type": "final", "data": wire_tb})
+            return
+
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue = asyncio.Queue()
+
+        def worker_stream():
+            try:
+                base_t = max(STOCKFISH_TIME_LIMIT, 2.0) if deep_mode else STOCKFISH_TIME_LIMIT
+                adaptive_t = compute_adaptive_time(board, base_t)
+                legal_count = board.legal_moves.count()
+                effective_pv = max(1, min(multipv, legal_count))
+                primary_t = adaptive_t if effective_pv == 1 else max(0.35, round(adaptive_t * 0.78, 2))
+
+                last_emit_ts = 0.0
+                last_emit_depth = 0
+                best_primary_info = None
+
+                with engine.analysis(board, chess.engine.Limit(time=primary_t), multipv=1) as analysis:
+                    for info in analysis:
+                        pv = info.get("pv")
+                        if not pv or pv[0] not in board.legal_moves:
+                            continue
+                        best_primary_info = dict(info)
+                        d = info.get("depth") or 0
+                        now = time.monotonic()
+                        if d >= 10 and (d >= last_emit_depth + 2 or (now - last_emit_ts) >= 0.16):
+                            last_emit_ts = now
+                            last_emit_depth = d
+                            mv = pv[0]
+                            ev_str, ev_cp, ev_bar = score_to_eval_data(info.get("score"))
+                            pt_san = san_to_pt_br(board.san(mv))
+                            from_sq = chess.square_name(mv.from_square)
+                            to_sq = chess.square_name(mv.to_square)
+                            partial = {
+                                "uci": mv.uci(),
+                                "from": from_sq,
+                                "to": to_sq,
+                                "pt_san": pt_san,
+                                "eval": ev_str,
+                                "eval_cp": ev_cp,
+                                "eval_bar": ev_bar,
+                                "depth": d,
+                                "display": f"**{pt_san}** ({from_sq} → {to_sq} · refinando d{d}...)",
+                                "candidates": [{"rank": 1, "uci": mv.uci(), "from": from_sq, "to": to_sq, "pt_san": pt_san, "eval": ev_str, "depth": d}],
+                            }
+                            loop.call_soon_threadsafe(q.put_nowait, ("partial", partial))
+
+                # Stage 2: warm-TT alternatives + threat using already-hot Hash!
+                merged: Dict[str, Dict[str, Any]] = {}
+                if best_primary_info and best_primary_info.get("pv"):
+                    mv0 = best_primary_info["pv"][0]
+                    if mv0 in board.legal_moves:
+                        merged[mv0.uci()] = best_primary_info
+
+                if effective_pv > 1 and legal_count > 1:
+                    alt_t = max(0.18, min(0.40, round(adaptive_t * 0.28, 2)))
+                    alt_infos = engine.analyse(board, chess.engine.Limit(time=alt_t), multipv=effective_pv)
+                    if isinstance(alt_infos, dict):
+                        alt_infos = [alt_infos]
+                    for inf in alt_infos:
+                        pv = inf.get("pv") or []
+                        if not pv or pv[0] not in board.legal_moves:
+                            continue
+                        u = pv[0].uci()
+                        ex = merged.get(u)
+                        if ex is None or (inf.get("depth") or 0) > (ex.get("depth") or 0):
+                            merged[u] = inf
+
+                ranked = sorted(
+                    merged.values(),
+                    key=lambda inf: (
+                        _extract_rel_cp(inf, board.turn) if _extract_rel_cp(inf, board.turn) is not None else -999999,
+                        inf.get("depth") or 0,
+                    ),
+                    reverse=True,
+                )[:effective_pv]
+
+                rel_cps = [_extract_rel_cp(inf, board.turn) for inf in ranked]
+                gap = (rel_cps[0] - rel_cps[1]) if (len(rel_cps) >= 2 and rel_cps[0] is not None and rel_cps[1] is not None) else None
+                best_rel = rel_cps[0] if rel_cps else None
+                cands_out: List[Dict[str, Any]] = []
+                for idx, inf in enumerate(ranked):
+                    pvm = inf.get("pv") or []
+                    if not pvm or pvm[0] not in board.legal_moves:
+                        continue
+                    mv = pvm[0]
+                    sc = inf.get("score")
+                    ev_str, ev_cp_w, bar_p = score_to_eval_data(sc)
+                    san_en = board.san(mv)
+                    pt_san = san_to_pt_br(san_en)
+                    pv_pt, pv_uci = format_pv(board, pvm, max_plies=6)
+                    motifs, meta = detect_gm_motifs(board, mv, sc, second_best_gap_cp=(gap if idx == 0 else None))
+                    f_sq = chess.square_name(mv.from_square)
+                    t_sq = chess.square_name(mv.to_square)
+                    cands_out.append({
+                        "rank": idx + 1, "uci": mv.uci(), "from": f_sq, "to": t_sq,
+                        "san": san_en, "pt_san": pt_san, "eval": ev_str, "eval_cp": ev_cp_w,
+                        "eval_bar": bar_p, "eval_diff": "" if idx == 0 else format_eval_diff(best_rel, rel_cps[idx]),
+                        "depth": inf.get("depth"), "wdl": wdl_to_dict(inf.get("wdl"), board.turn),
+                        "pv_pt": pv_pt, "pv_uci": pv_uci, "motifs": motifs,
+                        "display": format_move_locally(pt_san, f_sq, t_sq, meta),
+                    })
+
+                threat = None
+                if body.include_threat and cands_out and legal_count > 1:
+                    threat = _compute_opponent_threat_sync(engine, board, best_rel, max(0.08, min(0.18, adaptive_t * 0.16)))
+
+                loop.call_soon_threadsafe(q.put_nowait, ("done", (cands_out, threat, gap is not None and gap >= 150)))
+            except Exception as exc:
+                loop.call_soon_threadsafe(q.put_nowait, ("error", str(exc)))
+
+        phase = detect_game_phase(board)
+        opening_task = (
+            asyncio.to_thread(query_masters_opening, board, 0.7)
+            if USE_MASTERS_BOOK and phase == "Abertura"
+            else None
+        )
+
+        async with _engine_lock:
+            if engine is None:
+                await asyncio.to_thread(start_engine)
+            if engine is None:
+                yield _sse_line({"type": "final", "data": _error_wire("N/A", "**Erro** (Stockfish não disponível)")})
+                return
+
+            worker_fut = asyncio.to_thread(worker_stream)
+            worker_task = asyncio.ensure_future(worker_fut)
+
+            final_tuple = None
+            err_msg = None
+            while True:
+                kind, payload = await q.get()
+                if kind == "partial":
+                    yield _sse_line({"type": "partial", "data": payload})
+                elif kind == "done":
+                    final_tuple = payload
+                    break
+                elif kind == "error":
+                    err_msg = payload
+                    break
+            await worker_task
+
+        if err_msg:
+            if "died" in err_msg.lower() or "dead" in err_msg.lower():
+                async with _engine_lock:
+                    await asyncio.to_thread(start_engine)
+            yield _sse_line({"type": "final", "data": _error_wire("Error", f"**Erro** ({err_msg})")})
+            return
+
+        cands_out, threat, is_only = final_tuple
+        opening = (await opening_task) if opening_task is not None else detect_opening(board)
+        if not cands_out:
+            yield _sse_line({"type": "final", "data": _error_wire("N/A", "**Sem lances legais**")})
+            return
+
+        top = cands_out[0]
+        mistake = detect_opponent_mistake(body.prev_eval_cp, top.get("eval_cp"), board.turn)
+        coach_local = build_local_coach_explanation(
+            pt_san=top["pt_san"], motifs=top["motifs"], pv_pt=top["pv_pt"],
+            threat=threat, eval_str=top["eval"], opening=opening, tb_summary="", mistake=mistake,
+        )
+        wire = {
+            "uci": top["uci"], "from": top["from"], "to": top["to"],
+            "from_sq": top["from"], "to_sq": top["to"],
+            "eval": top["eval"], "eval_str": top["eval"], "eval_cp": top.get("eval_cp"),
+            "eval_bar": top["eval_bar"], "depth": top["depth"], "display": top["display"],
+            "coach": coach_local, "ai_available": _has_ai_key(),
+            "motifs": top["motifs"], "pv_pt": top["pv_pt"], "pv_uci": top.get("pv_uci", []),
+            "wdl": top["wdl"], "candidates": cands_out, "threat": threat,
+            "opponent_mistake": mistake, "opening": opening, "phase": phase,
+            "only_move": is_only, "tablebase": False, "tb_summary": "",
+            "deep_mode": deep_mode, "ponder_hit": False,
+            "repetition_count": rep_info["repetition_count"],
+            "repetition_warning": rep_info["repetition_warning"],
+            "turn": "w" if board.turn == chess.WHITE else "b",
+        }
+        if body.include_tactical_map:
+            wire["tactical_map"] = compute_tactical_map(board)
+        if not rep_info["has_full_history"]:
+            _move_cache.set(norm_key, wire)
+        yield _sse_line({"type": "final", "data": wire})
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/tactical-map")
+async def tactical_map_endpoint(body: TacticalMapRequest, request: Request):
+    if not _check_auth(request, allow_direct_loopback=True):
+        return JSONResponse(status_code=401, content={"status": "error"})
+    board = parse_fen_gracefully(body.fen)
+    if board is None or not board.is_valid():
+        return JSONResponse(status_code=400, content={"status": "error", "message": "FEN inválida."})
+    return JSONResponse(content={"status": "ok", "tactical_map": compute_tactical_map(board)})
+
+
+@app.get("/import-games")
+async def import_games_endpoint(request: Request, platform: str = "chesscom", username: str = "", limit: int = 10):
+    if not _check_auth(request, allow_direct_loopback=True):
+        return JSONResponse(status_code=401, content={"status": "error", "message": "Token inválido."})
+    try:
+        games = await asyncio.to_thread(fetch_public_games, platform, username, limit)
+        return JSONResponse(content={"status": "ok", "games": games})
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(ve)})
+    except Exception as exc:
+        return JSONResponse(status_code=502, content={"status": "error", "message": f"Não foi possível buscar partidas: {exc}"})
+
+
+def _play_bot_move_sync(
+    eng: chess.engine.SimpleEngine,
+    board: chess.Board,
+    elo: int,
+    time_limit: float,
+    player_prev_fen: Optional[str],
+    player_move_uci: Optional[str],
+) -> Dict[str, Any]:
+    coach_alert = None
+    # Live Coach: quickly evaluate if the player's last move was a mistake/blunder
+    if player_prev_fen and player_move_uci:
+        prev_b = parse_fen_gracefully(player_prev_fen)
+        if prev_b and prev_b.is_valid() and not prev_b.is_game_over():
+            try:
+                info_before = eng.analyse(prev_b, chess.engine.Limit(time=0.12))
+                _, cp_before, _ = score_to_eval_data(info_before.get("score"))
+                pv_before = info_before.get("pv") or []
+                best_uci = pv_before[0].uci() if pv_before else ""
+                best_pt = san_to_pt_br(prev_b.san(pv_before[0])) if (pv_before and pv_before[0] in prev_b.legal_moves) else ""
+
+                info_after = eng.analyse(board, chess.engine.Limit(time=0.12))
+                _, cp_after, _ = score_to_eval_data(info_after.get("score"))
+
+                win_before = _win_pct_from_cp(cp_before, prev_b.turn)
+                win_after = _win_pct_from_cp(cp_after, prev_b.turn)
+                win_loss = max(0.0, win_before - win_after)
+                cls, sym, acc = _classify_move(player_move_uci, best_uci, win_loss)
+                if cls in ("inaccuracy", "mistake", "blunder"):
+                    label = {"inaccuracy": "Imprecisão (?!)", "mistake": "Erro (?)", "blunder": "Capivara (??)"}[cls]
+                    coach_alert = {
+                        "classification": cls,
+                        "symbol": sym,
+                        "best_uci": best_uci,
+                        "best_pt": best_pt,
+                        "message": f"{label}! Melhor opção era {best_pt}. Você pode usar Voltar (Takeback) para tentar de novo.",
+                    }
+            except Exception:
+                coach_alert = None
+
+    # Configure calibrated ELO strength, play bot move, then ALWAYS restore full analysis strength!
+    use_limit_strength = "UCI_LimitStrength" in eng.options and "UCI_Elo" in eng.options
+    try:
+        if use_limit_strength and elo >= 1320:
+            elo_opt = eng.options["UCI_Elo"]
+            clamped_elo = max(elo_opt.min or 1320, min(elo_opt.max or 3190, elo))
+            eng.configure({"UCI_LimitStrength": True, "UCI_Elo": clamped_elo})
+        elif "Skill Level" in eng.options:
+            # Map 800..1319 to Skill Level 0..8
+            skill = max(0, min(20, int(round((elo - 800) / 110.0))))
+            if use_limit_strength:
+                eng.configure({"UCI_LimitStrength": False})
+            eng.configure({"Skill Level": skill})
+
+        res = eng.play(board, chess.engine.Limit(time=time_limit), info=chess.engine.INFO_SCORE)
+    finally:
+        restore: Dict[str, Any] = {}
+        if use_limit_strength:
+            restore["UCI_LimitStrength"] = False
+        if "Skill Level" in eng.options:
+            restore["Skill Level"] = STOCKFISH_SKILL_LEVEL
+        if restore:
+            eng.configure(restore)
+
+    mv = res.move
+    if mv is None:
+        return {"status": "game_over", "coach_alert": coach_alert}
+
+    san_en = board.san(mv)
+    pt_san = san_to_pt_br(san_en)
+    from_sq = chess.square_name(mv.from_square)
+    to_sq = chess.square_name(mv.to_square)
+    is_capture = board.is_capture(mv)
+    board.push(mv)
+    ev_str, ev_cp, ev_bar = score_to_eval_data(res.info.get("score") if res.info else None)
+
+    return {
+        "status": "ok",
+        "uci": mv.uci(),
+        "from": from_sq,
+        "to": to_sq,
+        "san": san_en,
+        "pt_san": pt_san,
+        "fen_after": board.fen(),
+        "is_capture": is_capture,
+        "is_check": board.is_check(),
+        "is_game_over": board.is_game_over(),
+        "result": board.result() if board.is_game_over() else "*",
+        "eval": ev_str,
+        "eval_bar": ev_bar,
+        "coach_alert": coach_alert,
+    }
+
+
+@app.post("/bot-move")
+async def bot_move_endpoint(body: BotMoveRequest, request: Request):
+    """Play a calibrated-ELO Stockfish move for the /estudo Practice vs Bot mode."""
+    if not _check_auth(request, allow_direct_loopback=True):
+        return JSONResponse(status_code=401, content={"status": "error", "message": "Token inválido."})
+
+    board = parse_fen_gracefully(body.fen)
+    if board is None or not board.is_valid():
+        return JSONResponse(status_code=400, content={"status": "error", "message": "FEN inválida."})
+    if board.is_game_over():
+        return JSONResponse(content={"status": "game_over", "result": board.result()})
+
+    async with _engine_lock:
+        if engine is None:
+            await asyncio.to_thread(start_engine)
+        if engine is None:
+            return JSONResponse(status_code=503, content={"status": "error", "message": "Stockfish não disponível."})
+        try:
+            out = await asyncio.to_thread(
+                _play_bot_move_sync,
+                engine,
+                board,
+                body.elo,
+                body.time_limit,
+                body.player_prev_fen,
+                body.player_move_uci,
+            )
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"status": "error", "message": str(exc)})
+
+    return JSONResponse(content=out)
+
+
+@app.post("/export-annotated-pgn")
+async def export_annotated_pgn_endpoint(body: ExportPgnRequest, request: Request):
+    """Build a standard annotated PGN string from reviewed plies."""
+    if not _check_auth(request, allow_direct_loopback=True):
+        return JSONResponse(status_code=401, content={"status": "error"})
+
+    h = body.headers or {}
+    lines = [
+        f'[Event "{h.get("event", "Revisão Chess Pro Assistant")}"]',
+        f'[White "{h.get("white", "Brancas")}"]',
+        f'[Black "{h.get("black", "Pretas")}"]',
+        f'[Result "{h.get("result", "*")}"]',
+        "",
+    ]
+
+    tokens: List[str] = []
+    nag_map = {"inaccuracy": "?!", "mistake": "?", "blunder": "??"}
+    for p in body.plies:
+        ply = int(p.get("ply", 0))
+        if ply <= 0:
+            continue
+        san = p.get("san") or p.get("pt_san") or ""
+        if not san:
+            continue
+        if p.get("color") == "w":
+            tokens.append(f"{p.get('move_number', (ply + 1) // 2)}.")
+        sym = nag_map.get(p.get("classification", ""), "")
+        tokens.append(f"{san}{sym}")
+        notes: List[str] = []
+        if p.get("eval"):
+            notes.append(f"eval {p['eval']}")
+        if sym and p.get("best_before_pt"):
+            notes.append(f"Melhor: {p['best_before_pt']}")
+        if notes:
+            tokens.append("{" + " | ".join(notes) + "}")
+
+    tokens.append(h.get("result", "*"))
+    lines.append(" ".join(tokens))
+    return PlainTextResponse("\n".join(lines), media_type="application/x-chess-pgn")
 
 
 class ParsePgnRequest(BaseModel):

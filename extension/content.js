@@ -35,6 +35,7 @@
   var lastKnownTurn = 'w';
   var lastEpSquare = '-';
   var castlingLost = { K: false, Q: false, k: false, q: false };
+  var recentFens = [];
   var lastEvalCp = null;
   var lastAnalysis = null;
   var lastPos = null;
@@ -46,6 +47,7 @@
     lastKnownTurn = 'w';
     lastEpSquare = '-';
     castlingLost = { K: false, Q: false, k: false, q: false };
+    recentFens = [];
     lastEvalCp = null;
     lastFenSent = '';
     lastPonderedFen = '';
@@ -182,6 +184,52 @@
       .catch(function (err) {
         if (cb) cb({ ok: false, status: 0, error: err && err.message ? err.message : 'Servidor offline' });
       });
+  }
+
+  function apiStream(path, body, onPartial, onFinal, onError) {
+    var url = settings.serverUrl + path;
+    var headers = {};
+    if (settings.apiToken) headers['X-API-Key'] = settings.apiToken;
+
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.connect) {
+      var finished = false;
+      var port = chrome.runtime.connect({ name: 'chess-pro-stream' });
+      port.onMessage.addListener(function (msg) {
+        if (!msg) return;
+        if (msg.type === 'partial' && msg.data && onPartial) {
+          onPartial(msg.data);
+        } else if (msg.type === 'final' && msg.data) {
+          finished = true;
+          try { port.disconnect(); } catch (_e) {}
+          if (onFinal) onFinal(msg.data);
+        } else if (msg.type === 'error') {
+          finished = true;
+          try { port.disconnect(); } catch (_e) {}
+          if (onError) onError(msg);
+        } else if (msg.type === 'done' && !finished) {
+          finished = true;
+          try { port.disconnect(); } catch (_e) {}
+        }
+      });
+      port.onDisconnect.addListener(function () {
+        if (!finished && onError) {
+          finished = true;
+          onError({ status: 0, error: 'Stream desconectado.' });
+        }
+      });
+      port.postMessage({ type: 'START_STREAM', url: url, headers: headers, body: body });
+      return function cancelStream() {
+        finished = true;
+        try { port.disconnect(); } catch (_e) {}
+      };
+    }
+
+    // Fallback to standard /best-move if connect() unavailable
+    apiRequest('/best-move', 'POST', body, function (res) {
+      if (res && res.ok && res.data) { if (onFinal) onFinal(res.data); }
+      else if (onError) onError(res || { status: 0 });
+    });
+    return function () {};
   }
 
   // ---------- Board, En Passant, Castling & Smart Turn Helpers ----------
@@ -681,6 +729,10 @@
   var evalBadgeEl = null;
   var autoBtnEl = null;
   var gmBtnEl = null;
+  var miniBtnEl = null;
+  var mirrorBtnEl = null;
+  var miniPillBarEl = null;
+  var mirrorBoxEl = null;
   var contextBarEl = null;
   var mistakeEl = null;
   var evalBarWhiteEl = null;
@@ -809,18 +861,33 @@
     autoBtnEl.type = 'button';
     gmBtnEl = el('button', 'chess-pro-gm-btn', 'GM');
     gmBtnEl.type = 'button';
+    mirrorBtnEl = el('button', 'chess-pro-icon-btn', '🔍');
+    mirrorBtnEl.type = 'button';
+    mirrorBtnEl.title = 'Espelho FEN (verificar leitura do tabuleiro)';
+    miniBtnEl = el('button', 'chess-pro-icon-btn', '▾');
+    miniBtnEl.type = 'button';
+    miniBtnEl.title = 'Alternar modo Mini-Pílula (1 linha)';
     var minBtn = el('button', '', '—');
     minBtn.id = 'chess-pro-minimize';
     minBtn.title = 'Minimizar/esconder';
     headerRight.appendChild(autoBtnEl);
     headerRight.appendChild(gmBtnEl);
+    headerRight.appendChild(mirrorBtnEl);
+    headerRight.appendChild(miniBtnEl);
     headerRight.appendChild(minBtn);
     header.appendChild(title);
     header.appendChild(headerRight);
     updateHeaderButtons();
 
+    miniPillBarEl = el('div', 'chess-pro-mini-bar', 'Aguardando lance...');
+    miniPillBarEl.style.display = 'none';
+
     var content = el('div');
     content.id = 'chess-pro-content';
+
+    mirrorBoxEl = el('div', 'chess-pro-mirror-box');
+    mirrorBoxEl.style.display = 'none';
+    content.appendChild(mirrorBoxEl);
 
     contextBarEl = el('div', 'chess-pro-context-bar');
     contextBarEl.style.display = 'none';
@@ -890,12 +957,60 @@
     content.appendChild(actions);
 
     wrap.appendChild(header);
+    wrap.appendChild(miniPillBarEl);
     wrap.appendChild(content);
     document.body.appendChild(wrap);
     cardEl = wrap;
 
     enableDrag(wrap, header);
     applySavedCardPosition(wrap);
+
+    function renderMirrorDiagnostic() {
+      var p = parsePosition();
+      mirrorBoxEl.textContent = '';
+      if (!p) {
+        mirrorBoxEl.textContent = 'Nenhum tabuleiro detectado nesta aba.';
+        return;
+      }
+      var uni = { K:'♔', Q:'♕', R:'♖', B:'♗', N:'♘', P:'♙', k:'♚', q:'♛', r:'♜', b:'♝', n:'♞', p:'♟' };
+      var boardStr = [];
+      var ranks = p.placement.split('/');
+      var count = 0;
+      for (var ri = 0; ri < ranks.length; ri++) {
+        var line = '';
+        for (var ci = 0; ci < ranks[ri].length; ci++) {
+          var ch = ranks[ri][ci];
+          if (ch >= '1' && ch <= '8') {
+            for (var k = 0; k < parseInt(ch, 10); k++) line += '· ';
+          } else {
+            line += (uni[ch] || ch) + ' ';
+            count++;
+          }
+        }
+        boardStr.push(line.trim());
+      }
+      var pre = el('pre', 'chess-pro-mirror-grid', boardStr.join('\n'));
+      var meta = el('div', 'chess-pro-mirror-meta', count + ' peças · Vez: ' + (p.turn === 'w' ? 'Brancas' : 'Pretas') + ' · Você: ' + (p.myColor === 'w' ? 'Brancas' : 'Pretas'));
+      var fenLine = el('div', 'chess-pro-mirror-fen', p.fen);
+      mirrorBoxEl.appendChild(meta);
+      mirrorBoxEl.appendChild(pre);
+      mirrorBoxEl.appendChild(fenLine);
+    }
+
+    mirrorBtnEl.addEventListener('click', function () {
+      var show = mirrorBoxEl.style.display === 'none';
+      mirrorBoxEl.style.display = show ? '' : 'none';
+      mirrorBtnEl.classList.toggle('active', show);
+      if (show) renderMirrorDiagnostic();
+    });
+
+    miniBtnEl.addEventListener('click', function () {
+      var isMini = wrap.classList.toggle('mini-pill');
+      content.classList.toggle('hidden', isMini);
+      miniPillBarEl.style.display = isMini ? 'block' : 'none';
+      miniBtnEl.textContent = isMini ? '▴' : '▾';
+      wrap.classList.remove('minimized');
+    });
 
     autoBtnEl.addEventListener('click', function () {
       saveLocalSettings({ autoAnalyze: !settings.autoAnalyze });
@@ -1074,10 +1189,20 @@
         var openLabel = (d.opening.eco ? d.opening.eco + ' · ' : '') + d.opening.name;
         contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill opening', openLabel));
       }
-      if (d.deep_mode && !d.tablebase) {
+    if (d.repetition_warning) {
+      contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill rep', 'Repetição ' + (d.repetition_count || 2) + '×'));
+    }
+    if (d.deep_mode && !d.tablebase) {
         contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill gm', 'Super-GM'));
       }
       contextBarEl.style.display = '';
+    }
+
+    if (miniPillBarEl) {
+      var topC = d.candidates && d.candidates[0];
+      miniPillBarEl.textContent = topC
+        ? ('[' + (d.eval || '0.0') + '] ' + topC.pt_san + ' (' + topC.from + '→' + topC.to + ')' + (d.depth ? ' · d' + d.depth : ''))
+        : (d.display || '').replace(/\*\*/g, '');
     }
 
     if (d.opponent_mistake && d.opponent_mistake.message) {
@@ -1173,11 +1298,34 @@
     });
   }
 
-  // ---------- Smart Analysis Loop + Background Pondering ----------
+  // ---------- Smart Streaming Analysis Loop + Background Pondering ----------
   var analyzing = false;
   var pendingRecheck = false;
   var requestSeq = 0;
   var lastFenSent = '';
+  var cancelActiveStream = null;
+
+  function renderPartialStream(pData, pos) {
+    ensureCard();
+    if (pData.eval && pData.eval !== 'N/A') {
+      evalBadgeEl.style.display = '';
+      evalBadgeEl.textContent = pData.eval;
+    }
+    if (pData.depth) {
+      depthBadgeEl.style.display = '';
+      depthBadgeEl.textContent = '⚡d' + pData.depth;
+    }
+    if (typeof pData.eval_bar === 'number') {
+      evalBarWhiteEl.style.width = pData.eval_bar + '%';
+    }
+    renderFormattedMove(moveBoxEl, pData.display || 'Refinando...');
+    if (miniPillBarEl && pData.pt_san) {
+      miniPillBarEl.textContent = '[' + (pData.eval || '...') + '] ' + pData.pt_san + ' (' + pData.from + '→' + pData.to + ') ⚡d' + (pData.depth || '');
+    }
+    if (pData.candidates && pData.candidates.length) {
+      drawArrows(pData.candidates, null, pos.flipped, null);
+    }
+  }
 
   function triggerPonder(pos) {
     if (!settings.enablePonder || !pos || !pos.fen) return;
@@ -1243,6 +1391,14 @@
     }
 
     lastFenSent = pos.fen;
+    if (recentFens[recentFens.length - 1] !== pos.fen) {
+      recentFens.push(pos.fen);
+      if (recentFens.length > 24) recentFens.shift();
+    }
+    if (cancelActiveStream) {
+      cancelActiveStream();
+      cancelActiveStream = null;
+    }
     analyzing = true;
     pendingRecheck = false;
     var mySeq = ++requestSeq;
@@ -1250,23 +1406,29 @@
     var statusLabel = pos.placement === INITIAL_PLACEMENT && pos.myColor === 'w'
       ? 'Você inicia de Brancas — calculando melhor abertura...'
       : (settings.deepMode
-        ? 'Calculando (Modo Super-GM — profundidade máxima)...'
-        : 'Analisando sua próxima jogada (Top 3)...');
+        ? 'Calculando ao vivo (Modo Super-GM)...'
+        : 'Calculando ao vivo (Top 3)...');
     moveBoxEl.textContent = statusLabel;
 
-    apiRequest(
-      '/best-move',
-      'POST',
+    cancelActiveStream = apiStream(
+      '/best-move-stream',
       {
         fen: pos.fen,
         site: site,
         multipv: settings.deepMode ? 1 : (settings.showTop3Arrows ? 3 : 1),
         include_threat: settings.showThreatArrow,
         deep_mode: settings.deepMode,
-        prev_eval_cp: lastEvalCp
+        prev_eval_cp: lastEvalCp,
+        recent_fens: recentFens.slice(-20)
       },
-      function (res) {
+      function onPartial(pData) {
+        if (mySeq !== requestSeq) return;
+        setOnline(true);
+        renderPartialStream(pData, pos);
+      },
+      function onFinal(d) {
         analyzing = false;
+        cancelActiveStream = null;
 
         if (mySeq !== requestSeq || pendingRecheck) {
           var latest = parsePosition();
@@ -1278,26 +1440,26 @@
           pendingRecheck = false;
         }
 
-        if (!res || !res.data) {
-          setOnline(false);
-          setSimpleMessage('Servidor offline em ' + settings.serverUrl + '. Rode o iniciar.bat ou verifique o túnel remoto.');
-          removeArrow();
-          return;
-        }
-        if (res.status === 401) {
-          setOnline(true);
-          setSimpleMessage('Token de acesso inválido. Abra o ícone da extensão e informe o token.');
-          removeArrow();
-          return;
-        }
         setOnline(true);
-        var d = res.data;
         if (d && d.from && d.to && d.from !== 'N/A') {
           renderAnalysis(d, pos, mySeq);
         } else {
           setSimpleMessage((d && d.display ? d.display.replace(/\*\*/g, '') : 'Sem sugestão no momento.'));
           removeArrow();
         }
+      },
+      function onErr(err) {
+        analyzing = false;
+        cancelActiveStream = null;
+        if (err && err.status === 401) {
+          setOnline(true);
+          setSimpleMessage('Token de acesso inválido. Abra o ícone da extensão e informe o token.');
+          removeArrow();
+          return;
+        }
+        setOnline(false);
+        setSimpleMessage('Servidor offline em ' + settings.serverUrl + '. Rode o iniciar.bat ou verifique o túnel remoto.');
+        removeArrow();
       }
     );
   }
