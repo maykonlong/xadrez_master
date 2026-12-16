@@ -97,6 +97,66 @@
   border-color: rgba(245, 158, 11, 0.45);
 }
 
+.chess-pro-header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chess-pro-gm-btn {
+  background: #27272a;
+  border: 1px solid #3f3f46;
+  color: #a1a1aa;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  letter-spacing: 0.4px;
+  transition: all 0.15s ease;
+}
+
+.chess-pro-gm-btn:hover {
+  border-color: #f59e0b;
+  color: #fde68a;
+}
+
+.chess-pro-gm-btn.active {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: #f59e0b;
+  color: #fcd34d;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.28);
+}
+
+.chess-pro-context-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.chess-pro-ctx-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: #242429;
+  color: #a1a1aa;
+  border: 1px solid #32323a;
+}
+
+.chess-pro-ctx-pill.opening {
+  color: #93c5fd;
+  border-color: rgba(59, 130, 246, 0.35);
+  background: rgba(59, 130, 246, 0.12);
+}
+
+.chess-pro-ctx-pill.tb,
+.chess-pro-ctx-pill.gm {
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.14);
+}
+
 #chess-pro-minimize {
   background: transparent;
   border: none;
@@ -212,6 +272,12 @@
   background: rgba(129, 182, 76, 0.14);
   color: #bef264;
   border: 1px solid rgba(129, 182, 76, 0.28);
+}
+
+.chess-pro-chip.critical {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.45);
 }
 
 /* Coach Explanation */

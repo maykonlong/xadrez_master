@@ -9,6 +9,7 @@
 
   var serverUrlEl = document.getElementById('serverUrl');
   var apiTokenEl = document.getElementById('apiToken');
+  var deepModeEl = document.getElementById('deepMode');
   var showTop3El = document.getElementById('showTop3');
   var showThreatEl = document.getElementById('showThreat');
   var btnSave = document.getElementById('btnSave');
@@ -93,7 +94,8 @@
         setStatus(false, 'Servidor online, mas exige Token de acesso remoto.');
         return;
       }
-      setStatus(true, 'Conectado! Stockfish pronto (v' + (d.version || '2.0') + ').');
+      var hw = (d.threads ? ' · ' + d.threads + ' threads' : '') + (d.hash_mb ? ' · ' + d.hash_mb + 'MB' : '');
+      setStatus(true, 'Conectado! Stockfish v' + (d.version || '2.1') + hw);
     });
   }
 
@@ -102,12 +104,14 @@
     {
       serverUrl: DEFAULT_SERVER,
       apiToken: '',
+      deepMode: false,
       showTop3Arrows: true,
       showThreatArrow: true
     },
     function (items) {
       serverUrlEl.value = items.serverUrl || DEFAULT_SERVER;
       apiTokenEl.value = items.apiToken || '';
+      deepModeEl.checked = !!items.deepMode;
       showTop3El.checked = items.showTop3Arrows !== false;
       showThreatEl.checked = items.showThreatArrow !== false;
       testConnection(normalizeUrl(serverUrlEl.value), apiTokenEl.value.trim());
@@ -128,6 +132,7 @@
         {
           serverUrl: url,
           apiToken: token,
+          deepMode: deepModeEl.checked,
           showTop3Arrows: showTop3El.checked,
           showThreatArrow: showThreatEl.checked
         },
@@ -162,7 +167,13 @@
       '/best-move',
       'POST',
       token,
-      { fen: fen, site: 'study', multipv: 3, include_threat: true },
+      {
+        fen: fen,
+        site: 'study',
+        multipv: deepModeEl.checked ? 1 : (showTop3El.checked ? 3 : 1),
+        include_threat: showThreatEl.checked,
+        deep_mode: deepModeEl.checked
+      },
       function (res) {
         btnAnalyzeFen.disabled = false;
         btnAnalyzeFen.textContent = 'Analisar posição';

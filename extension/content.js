@@ -10,6 +10,7 @@
   var settings = {
     serverUrl: DEFAULT_API,
     apiToken: '',
+    deepMode: false,
     showTop3Arrows: true,
     showThreatArrow: true
   };
@@ -30,14 +31,17 @@
         {
           serverUrl: DEFAULT_API,
           apiToken: '',
+          deepMode: false,
           showTop3Arrows: true,
           showThreatArrow: true
         },
         function (items) {
           settings.serverUrl = normalizeUrl(items.serverUrl);
           settings.apiToken = String(items.apiToken || '').trim();
+          settings.deepMode = !!items.deepMode;
           settings.showTop3Arrows = items.showTop3Arrows !== false;
           settings.showThreatArrow = items.showThreatArrow !== false;
+          updateGmBtn();
           if (cb) cb();
         }
       );
@@ -45,6 +49,10 @@
         if (area !== 'sync') return;
         if (changes.serverUrl) settings.serverUrl = normalizeUrl(changes.serverUrl.newValue);
         if (changes.apiToken) settings.apiToken = String(changes.apiToken.newValue || '').trim();
+        if (changes.deepMode) {
+          settings.deepMode = !!changes.deepMode.newValue;
+          updateGmBtn();
+        }
         if (changes.showTop3Arrows) settings.showTop3Arrows = changes.showTop3Arrows.newValue !== false;
         if (changes.showThreatArrow) settings.showThreatArrow = changes.showThreatArrow.newValue !== false;
         if (lastAnalysis && lastPos) {
@@ -396,6 +404,8 @@
   var statusDotEl = null;
   var depthBadgeEl = null;
   var evalBadgeEl = null;
+  var gmBtnEl = null;
+  var contextBarEl = null;
   var evalBarWhiteEl = null;
   var wdlWrapEl = null;
   var moveBoxEl = null;
@@ -407,6 +417,14 @@
 
   var lastAnalysis = null;
   var lastPos = null;
+
+  function updateGmBtn() {
+    if (!gmBtnEl) return;
+    gmBtnEl.classList.toggle('active', !!settings.deepMode);
+    gmBtnEl.title = settings.deepMode
+      ? 'Modo Super-GM ATIVO (100% CPU focado no #1)'
+      : 'Ativar Modo Super-GM (100% CPU focado no #1)';
+  }
 
   function el(tag, className, text) {
     var node = document.createElement(tag);
@@ -437,15 +455,26 @@
     title.appendChild(depthBadgeEl);
     title.appendChild(evalBadgeEl);
 
+    var headerRight = el('div', 'chess-pro-header-right');
+    gmBtnEl = el('button', 'chess-pro-gm-btn', 'GM');
+    gmBtnEl.type = 'button';
+    updateGmBtn();
     var minBtn = el('button', '', '—');
     minBtn.id = 'chess-pro-minimize';
     minBtn.title = 'Minimizar/esconder';
+    headerRight.appendChild(gmBtnEl);
+    headerRight.appendChild(minBtn);
     header.appendChild(title);
-    header.appendChild(minBtn);
+    header.appendChild(headerRight);
 
     // Content
     var content = el('div');
     content.id = 'chess-pro-content';
+
+    // Context Bar (Game Phase + Opening ECO + Syzygy TB)
+    contextBarEl = el('div', 'chess-pro-context-bar');
+    contextBarEl.style.display = 'none';
+    content.appendChild(contextBarEl);
 
     // Eval Bar
     var evalBarTrack = el('div', 'chess-pro-evalbar-track');
@@ -509,6 +538,14 @@
     document.body.appendChild(wrap);
     cardEl = wrap;
 
+    gmBtnEl.addEventListener('click', function () {
+      settings.deepMode = !settings.deepMode;
+      updateGmBtn();
+      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.sync) {
+        chrome.storage.sync.set({ deepMode: settings.deepMode });
+      }
+      analyze(true);
+    });
     minBtn.addEventListener('click', function () {
       content.classList.toggle('hidden');
       wrap.classList.toggle('minimized');
@@ -530,6 +567,7 @@
   function setSimpleMessage(msg) {
     ensureCard();
     moveBoxEl.textContent = msg;
+    if (contextBarEl) contextBarEl.style.display = 'none';
     motifsEl.style.display = 'none';
     coachEl.style.display = 'none';
     pvBoxEl.style.display = 'none';
@@ -607,6 +645,29 @@
       wdlWrapEl.style.display = 'none';
     }
 
+    // Context Bar (Game phase + Opening + Syzygy Tablebase)
+    if (contextBarEl) {
+      contextBarEl.textContent = '';
+      var hasCtx = false;
+      if (d.phase) {
+        contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill phase', d.phase));
+        hasCtx = true;
+      }
+      if (d.tablebase) {
+        contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill tb', 'Tablebase 7p (Perfeito)'));
+        hasCtx = true;
+      } else if (d.opening && d.opening.name) {
+        var openLabel = (d.opening.eco ? d.opening.eco + ' · ' : '') + d.opening.name;
+        contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill opening', openLabel));
+        hasCtx = true;
+      }
+      if (d.deep_mode && !d.tablebase) {
+        contextBarEl.appendChild(el('span', 'chess-pro-ctx-pill gm', 'Super-GM'));
+        hasCtx = true;
+      }
+      contextBarEl.style.display = hasCtx ? '' : 'none';
+    }
+
     // Primary move
     renderFormattedMove(moveBoxEl, d.display || 'Sem sugestão no momento.');
 
@@ -615,7 +676,8 @@
       motifsEl.style.display = '';
       motifsEl.textContent = '';
       d.motifs.forEach(function (m) {
-        motifsEl.appendChild(el('span', 'chess-pro-chip', m));
+        var isCritical = m === 'Lance único' || m === 'Sacrifício tático' || m.indexOf('Mate') >= 0;
+        motifsEl.appendChild(el('span', isCritical ? 'chess-pro-chip critical' : 'chess-pro-chip', m));
       });
     } else {
       motifsEl.style.display = 'none';
@@ -706,7 +768,9 @@
     if (!force && pos.fen === lastFenSent) return;
     lastFenSent = pos.fen;
     analyzing = true;
-    moveBoxEl.textContent = 'Analisando (Stockfish MultiPV)...';
+    moveBoxEl.textContent = settings.deepMode
+      ? 'Calculando (Modo Super-GM — profundidade máxima)...'
+      : 'Analisando (Stockfish MultiPV)...';
 
     apiRequest(
       '/best-move',
@@ -714,8 +778,9 @@
       {
         fen: pos.fen,
         site: site,
-        multipv: settings.showTop3Arrows ? 3 : 1,
-        include_threat: settings.showThreatArrow
+        multipv: settings.deepMode ? 1 : (settings.showTop3Arrows ? 3 : 1),
+        include_threat: settings.showThreatArrow,
+        deep_mode: settings.deepMode
       },
       function (res) {
         analyzing = false;

@@ -34,10 +34,20 @@
 </head>
 <body>
 <div class="container">
-  <h1>Chess Pro Assistant v2.0</h1>
-  <p class="sub">Cole sua chave da IA (opcional), ajuste as opções e clique em <b>Salvar</b>. O Stockfish roda com análise MultiPV (Top 3), WDL, linha principal e detecção de ameaças automaticamente.</p>
+  <h1>Chess Pro Assistant v2.1</h1>
+  <p class="sub">Stockfish 17.1 NNUE multi-core, Tablebase Syzygy 7 peças (finais matematicamente perfeitos), livro de aberturas ECO, MultiPV, WDL e explicações de treinador.</p>
   <div id="savedBanner" class="saved-banner"></div>
   <form id="form">
+    <div class="grupo">
+      <label for="strengthPreset">Perfil de força do motor</label>
+      <select id="strengthPreset">
+        <option value="custom">Personalizado (manter valores atuais)</option>
+        <option value="fast">Rápido (0.8s · 256MB Hash · Multi-core)</option>
+        <option value="balanced">Equilibrado (1.5s · 256MB Hash · Multi-core)</option>
+        <option value="supergm">Super-GM (2.5s · 512MB Hash · Força máxima 3600+ Elo)</option>
+        <option value="ultra">Ultra Profundo (4.0s · 1024MB Hash · Análise de torneio)</option>
+      </select>
+    </div>
     <div class="grupo">
       <label for="preset">Provedor da IA (explicações de treinador)</label>
       <select id="preset">
@@ -92,6 +102,21 @@
         <label for="skillLevel">Nível de força (0-20)</label>
         <input type="number" id="skillLevel" value="20" min="0" max="20">
       </div>
+      <div class="grupo">
+        <label for="threads">Threads de CPU (0 = automático)</label>
+        <input type="number" id="threads" value="0" min="0" max="32">
+        <div class="dica" id="threadsHint">0 escolhe automaticamente os núcleos ideais do seu processador.</div>
+      </div>
+      <div class="grupo">
+        <label for="hashMb">Memória Hash (MB, 16–2048)</label>
+        <input type="number" id="hashMb" value="256" min="16" max="2048" step="64">
+      </div>
+      <div class="grupo">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input type="checkbox" id="useSyzygy" checked style="width:16px;height:16px;accent-color:#81b64c;">
+          Usar Tablebase Syzygy 7 peças (finais matematicamente perfeitos)
+        </label>
+      </div>
     </details>
 
     <button type="submit" id="btnSalvar">Salvar e pronto</button>
@@ -108,6 +133,7 @@
     sem_ia:     { url: 'https://openrouter.ai/api/v1',   model: 'openrouter/free' }
   };
   var form = document.getElementById('form');
+  var strengthPresetEl = document.getElementById('strengthPreset');
   var presetEl = document.getElementById('preset');
   var apiKeyEl = document.getElementById('apiKey');
   var accessTokenEl = document.getElementById('accessToken');
@@ -118,9 +144,30 @@
   var sfPathEl = document.getElementById('stockfishPath');
   var sfTimeEl = document.getElementById('stockfishTime');
   var skillEl = document.getElementById('skillLevel');
+  var threadsEl = document.getElementById('threads');
+  var threadsHintEl = document.getElementById('threadsHint');
+  var hashEl = document.getElementById('hashMb');
+  var syzygyEl = document.getElementById('useSyzygy');
   var statusEl = document.getElementById('status');
   var savedBannerEl = document.getElementById('savedBanner');
   var btnEl = document.getElementById('btnSalvar');
+
+  var STRENGTH_PRESETS = {
+    fast:     { time: 0.8, skill: 20, threads: 0, hash: 256,  syzygy: true },
+    balanced: { time: 1.5, skill: 20, threads: 0, hash: 256,  syzygy: true },
+    supergm:  { time: 2.5, skill: 20, threads: 0, hash: 512,  syzygy: true },
+    ultra:    { time: 4.0, skill: 20, threads: 0, hash: 1024, syzygy: true }
+  };
+
+  strengthPresetEl.addEventListener('change', function(){
+    var sp = STRENGTH_PRESETS[strengthPresetEl.value];
+    if (!sp) return;
+    sfTimeEl.value = sp.time;
+    skillEl.value = sp.skill;
+    threadsEl.value = sp.threads;
+    hashEl.value = sp.hash;
+    syzygyEl.checked = sp.syzygy;
+  });
 
   var hasSavedAiKey = false;
   var hasSavedToken = false;
@@ -170,6 +217,12 @@
     if (cfg.ai_model) modelEl.value = cfg.ai_model;
     if (typeof cfg.stockfish_time_limit === 'number') sfTimeEl.value = cfg.stockfish_time_limit;
     if (typeof cfg.stockfish_skill_level === 'number') skillEl.value = cfg.stockfish_skill_level;
+    if (typeof cfg.stockfish_threads === 'number') threadsEl.value = cfg.stockfish_threads;
+    if (typeof cfg.stockfish_hash === 'number') hashEl.value = cfg.stockfish_hash;
+    if (typeof cfg.use_syzygy_tb === 'boolean') syzygyEl.checked = cfg.use_syzygy_tb;
+    if (cfg.effective_threads && cfg.cpu_count) {
+      threadsHintEl.textContent = 'Ativo agora: ' + cfg.effective_threads + ' threads (de ' + cfg.cpu_count + ' núcleos detectados). 0 = automático.';
+    }
     if (cfg.stockfish_path) sfPathEl.placeholder = 'Auto: ' + cfg.stockfish_path;
     presetEl.value = detectPreset(cfg.ai_base_url, !!cfg.ai_api_key_masked);
     if (cfg.ai_api_key_masked) {
@@ -199,6 +252,8 @@
     var rawToken = accessTokenEl.value.trim();
     var tokenPayload = (!rawToken && hasSavedToken) ? KEEP_SENTINEL : rawToken;
 
+    var parsedThreads = parseInt(threadsEl.value, 10);
+    var parsedHash = parseInt(hashEl.value, 10);
     var dados = {
       ai_api_key: aiKeyPayload,
       ai_base_url: urlEl.value.trim(),
@@ -206,6 +261,9 @@
       stockfish_path: sfPathEl.value.trim(),
       stockfish_time_limit: parseFloat(sfTimeEl.value) || 1.5,
       stockfish_skill_level: skillVal,
+      stockfish_threads: isNaN(parsedThreads) ? 0 : Math.max(0, Math.min(32, parsedThreads)),
+      stockfish_hash: isNaN(parsedHash) ? 256 : Math.max(16, Math.min(2048, parsedHash)),
+      use_syzygy_tb: !!syzygyEl.checked,
       api_access_token: tokenPayload
     };
 
@@ -224,7 +282,9 @@
           updateSavedBanner(res.ai_api_key_masked, modelEl.value.trim(), res.engine_ready);
           mostrar('ok', [
             'Pronto, configuração salva em backend/.env!',
-            res.engine_ready ? 'Stockfish pronto com análise MultiPV + WDL + ameaças.' : 'Aviso: Stockfish não encontrado — rode o iniciar.bat pela primeira vez.',
+            res.engine_ready
+              ? 'Stockfish pronto (' + (res.effective_threads || '?') + ' threads · ' + (res.stockfish_hash || 256) + 'MB Hash · Syzygy ' + (res.use_syzygy_tb ? 'ON' : 'OFF') + ').'
+              : 'Aviso: Stockfish não encontrado — rode o iniciar.bat pela primeira vez.',
             res.auth_required ? 'Proteção por Token remoto ATIVA (configure o mesmo token no ícone da extensão).' : 'Modo local sem token ativo.'
           ]);
         } else {

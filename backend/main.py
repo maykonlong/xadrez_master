@@ -1,7 +1,8 @@
 """
-Chess Pro Assistant - FastAPI Backend Server
-MultiPV analysis, WDL probabilities, tactical/strategic motifs, threat detection,
-principal variation (PV) in PT-BR, optional AI coach explanation, and optional remote auth.
+Chess Pro Assistant v2.1 - FastAPI Backend Server (Super-GM Edition)
+Multi-core Stockfish 17.1 NNUE, MultiPV / Super-GM deep focus mode,
+7-piece Syzygy Endgame Tablebase, ECO Opening Book, GM tactical/positional motifs,
+WDL probabilities, opponent threat detection, AI Coach, and optional remote auth.
 """
 import os
 import hmac
@@ -20,6 +21,16 @@ from pydantic import BaseModel, Field
 
 import chess
 import chess.engine
+
+from chess_intelligence import (
+    PIECE_VALUES,
+    detect_game_phase,
+    detect_gm_motifs,
+    detect_opening,
+    query_syzygy_tablebase,
+    san_to_pt_br,
+    translate_piece,
+)
 
 # ---------------------------------------------------------------------------
 # Paths: backend/ is this file's folder; project root is its parent.
@@ -48,11 +59,33 @@ def normalize_ai_base_url(url: str) -> str:
     return clean
 
 
+def auto_threads() -> int:
+    """Choose optimal CPU thread count leaving headroom for the OS/browser."""
+    cpus = os.cpu_count() or 4
+    if cpus <= 4:
+        return max(1, cpus - 1)
+    return min(8, cpus - 2)
+
+
+def _parse_int_env(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        val = int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return max(lo, min(hi, val))
+
+
+def _parse_bool_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on", "sim")
+
+
 def find_stockfish(wanted: str = "") -> str:
     """
     Locate the Stockfish binary without the user having to type any path.
     Order: explicit .env value -> project-bundled build -> common installs -> PATH.
-    Returns the first path that exists, or '' if nothing was found.
     """
     candidates = []
     if wanted:
@@ -79,10 +112,10 @@ try:
     STOCKFISH_TIME_LIMIT: float = float(os.getenv("STOCKFISH_TIME_LIMIT", "1.5"))
 except ValueError:
     STOCKFISH_TIME_LIMIT = 1.5
-try:
-    STOCKFISH_SKILL_LEVEL: int = int(os.getenv("STOCKFISH_SKILL_LEVEL", "20"))
-except ValueError:
-    STOCKFISH_SKILL_LEVEL = 20
+STOCKFISH_SKILL_LEVEL: int = _parse_int_env("STOCKFISH_SKILL_LEVEL", 20, 0, 20)
+STOCKFISH_THREADS: int = _parse_int_env("STOCKFISH_THREADS", 0, 0, 32)  # 0 = auto
+STOCKFISH_HASH: int = _parse_int_env("STOCKFISH_HASH", 256, 16, 2048)
+USE_SYZYGY_TB: bool = _parse_bool_env("USE_SYZYGY_TB", True)
 AI_BASE_URL: str = normalize_ai_base_url(os.getenv("AI_BASE_URL", "https://openrouter.ai/api/v1"))
 AI_API_KEY: str = os.getenv("AI_API_KEY", "").strip()
 AI_MODEL: str = os.getenv("AI_MODEL", "openrouter/free").strip() or "openrouter/free"
@@ -99,6 +132,10 @@ engine: Optional[chess.engine.SimpleEngine] = None
 _engine_lock = asyncio.Lock()
 
 
+def effective_threads() -> int:
+    return STOCKFISH_THREADS if STOCKFISH_THREADS > 0 else auto_threads()
+
+
 # ---------------------------------------------------------------------------
 # Pydantic models
 # ---------------------------------------------------------------------------
@@ -107,6 +144,7 @@ class BestMoveRequest(BaseModel):
     site: str = Field("study", description="Site identifier, e.g., 'www.chess.com', 'lichess.org', or 'study'")
     multipv: int = Field(3, ge=1, le=5, description="Number of top candidate moves to compute (1-5)")
     include_threat: bool = Field(True, description="Whether to compute the opponent's main threat")
+    deep_mode: bool = Field(False, description="Super-GM maximum strength mode (100% CPU focus on #1 move)")
 
 
 class ConfigSaveRequest(BaseModel):
@@ -116,6 +154,9 @@ class ConfigSaveRequest(BaseModel):
     stockfish_path: str = Field("", description="Stockfish path (optional, auto-detected when empty)")
     stockfish_time_limit: float = Field(1.5, description="Seconds per analysis")
     stockfish_skill_level: int = Field(20, description="0-20, 20 is strongest")
+    stockfish_threads: int = Field(0, description="CPU threads (0 = auto)")
+    stockfish_hash: int = Field(256, description="Transposition table Hash in MB (16-2048)")
+    use_syzygy_tb: bool = Field(True, description="Enable 7-piece Syzygy endgame tablebase")
     api_access_token: str = Field("", description="Optional token to protect remote access (X-API-Key)")
 
 
@@ -147,7 +188,7 @@ def parse_fen_gracefully(fen: str) -> Optional[chess.Board]:
 # Engine lifecycle
 # ---------------------------------------------------------------------------
 def start_engine() -> None:
-    """(Re)start the Stockfish engine using the currently resolved path."""
+    """(Re)start the Stockfish engine using multi-core Threads, Hash, Skill Level, and WDL."""
     global engine
     if engine is not None:
         try:
@@ -159,9 +200,10 @@ def start_engine() -> None:
         print("[WARNING] Stockfish nao encontrado. Abra a pagina de configuracao (config.html) ou rode o iniciar.bat.")
         return
     try:
-        print(f"[Backend] Starting Stockfish at {STOCKFISH_PATH}...")
+        threads = effective_threads()
+        print(f"[Backend] Starting Stockfish at {STOCKFISH_PATH} (Threads={threads}, Hash={STOCKFISH_HASH}MB)...")
         engine = chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH)
-        opts: Dict[str, Any] = {"Threads": 2, "Hash": 128}
+        opts: Dict[str, Any] = {"Threads": threads, "Hash": STOCKFISH_HASH}
         if 0 <= STOCKFISH_SKILL_LEVEL <= 20 and "Skill Level" in engine.options:
             opts["Skill Level"] = STOCKFISH_SKILL_LEVEL
         if "UCI_ShowWDL" in engine.options:
@@ -176,8 +218,15 @@ def start_engine() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global engine
-    ai_status = f"configurada ({AI_MODEL} @ {AI_BASE_URL})" if (AI_API_KEY and AI_API_KEY != "sua_chave_api_aqui") else "modo local (sem chave)"
-    print(f"[Backend] Configuracao carregada de backend/.env | IA: {ai_status}")
+    ai_status = (
+        f"configurada ({AI_MODEL} @ {AI_BASE_URL})"
+        if (AI_API_KEY and AI_API_KEY != "sua_chave_api_aqui")
+        else "modo local (sem chave)"
+    )
+    print(
+        f"[Backend] Config carregada de backend/.env | IA: {ai_status} | "
+        f"Threads={effective_threads()} Hash={STOCKFISH_HASH}MB Syzygy={USE_SYZYGY_TB}"
+    )
     start_engine()
     try:
         yield
@@ -196,7 +245,7 @@ async def lifespan(app: FastAPI):
 # In-memory LRU cache for recently computed analyses
 # ---------------------------------------------------------------------------
 class LRUCache:
-    def __init__(self, max_size: int = 80):
+    def __init__(self, max_size: int = 100):
         self.cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self.max_size = max_size
 
@@ -214,61 +263,13 @@ class LRUCache:
             self.cache.popitem(last=False)
 
 
-_move_cache = LRUCache(max_size=80)
+_move_cache = LRUCache(max_size=100)
 
 
 # ---------------------------------------------------------------------------
-# Piece translation & Portuguese notation helpers
+# Formatting, Score, Eval Bar & WDL helpers
 # ---------------------------------------------------------------------------
-NOTATION_MAP = {
-    "P": "Peão",
-    "N": "Cavalo",
-    "B": "Bispo",
-    "R": "Torre",
-    "Q": "Dama",
-    "K": "Rei",
-}
-
-PT_BR_PIECE_LETTER = {
-    "K": "R",
-    "Q": "D",
-    "R": "T",
-    "B": "B",
-    "N": "C",
-    "P": "",
-}
-
-PIECE_VALUES = {
-    chess.PAWN: 1,
-    chess.KNIGHT: 3,
-    chess.BISHOP: 3,
-    chess.ROOK: 5,
-    chess.QUEEN: 9,
-    chess.KING: 100,
-}
-
-CENTER_SQUARES = {chess.E4, chess.D4, chess.E5, chess.D5}
-
-
-def translate_piece(symbol: str) -> str:
-    """Convert piece symbol to Portuguese name."""
-    return NOTATION_MAP.get(symbol.upper(), symbol)
-
-
-def san_to_pt_br(san_en: str) -> str:
-    """Convert English SAN (e.g. Nf6+, exd8=Q#) to PT-BR SAN (Cf6+, exd8=D#)."""
-    if not san_en:
-        return san_en
-    pt = san_en
-    if pt[0] in PT_BR_PIECE_LETTER and not pt.startswith("O-O"):
-        pt = PT_BR_PIECE_LETTER[pt[0]] + pt[1:]
-    for en_letter, pt_letter in PT_BR_PIECE_LETTER.items():
-        if en_letter != "P" and f"={en_letter}" in pt:
-            pt = pt.replace(f"={en_letter}", f"={pt_letter}")
-    return pt
-
-
-def format_pv_pt(board: chess.Board, pv_moves: List[chess.Move], max_plies: int = 5) -> List[str]:
+def format_pv_pt(board: chess.Board, pv_moves: List[chess.Move], max_plies: int = 6) -> List[str]:
     """Convert the principal variation moves into PT-BR SAN list."""
     sim = board.copy(stack=False)
     out: List[str] = []
@@ -280,16 +281,8 @@ def format_pv_pt(board: chess.Board, pv_moves: List[chess.Move], max_plies: int 
     return out
 
 
-# ---------------------------------------------------------------------------
-# Score, eval bar & WDL helpers
-# ---------------------------------------------------------------------------
 def score_to_eval_data(score_obj: Optional[chess.engine.PovScore]) -> Tuple[str, Optional[int], float]:
-    """
-    Convert a PovScore to:
-      - eval_str (White perspective, e.g. '+1.4', '-0.3', 'M3', '-M2')
-      - eval_cp_white (integer centipawns from White perspective, +/-10000 for mate)
-      - white_bar_pct (2.0..98.0 for visual eval bar)
-    """
+    """Convert PovScore to (eval_str, eval_cp_white, white_bar_pct)."""
     if score_obj is None:
         return "N/A", None, 50.0
     white_score = score_obj.white()
@@ -303,7 +296,6 @@ def score_to_eval_data(score_obj: Optional[chess.engine.PovScore]) -> Tuple[str,
     if cp is None:
         return "N/A", None, 50.0
     eval_str = f"{cp / 100.0:+.1f}"
-    # Smooth Lichess-style logistic curve for visual evaluation bar
     clamped_cp = max(-2000, min(2000, cp))
     win_chance = 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * clamped_cp)) - 1.0)
     white_bar_pct = round(max(3.0, min(97.0, win_chance)), 1)
@@ -311,7 +303,7 @@ def score_to_eval_data(score_obj: Optional[chess.engine.PovScore]) -> Tuple[str,
 
 
 def format_eval_diff(best_cp_rel: Optional[int], cand_cp_rel: Optional[int]) -> str:
-    """Format centipawn loss of a candidate move compared to #1 (from side-to-move perspective)."""
+    """Format centipawn loss of a candidate move compared to #1."""
     if best_cp_rel is None or cand_cp_rel is None:
         return ""
     diff = cand_cp_rel - best_cp_rel
@@ -339,153 +331,13 @@ def wdl_to_dict(wdl_obj: Any, turn: chess.Color) -> Optional[Dict[str, float]]:
         return None
 
 
-# ---------------------------------------------------------------------------
-# Tactical & Strategic Motif Detection (pure python-chess)
-# ---------------------------------------------------------------------------
-def detect_move_motifs(
-    board: chess.Board,
-    move: chess.Move,
-    score_obj: Optional[chess.engine.PovScore],
-) -> Tuple[List[str], Dict[str, Any]]:
-    """
-    Inspect the move on the board and extract tactical/strategic motifs in PT-BR.
-    Returns (motifs_list, metadata_dict).
-    """
-    mover_color = board.turn
-    enemy_color = not mover_color
-    piece = board.piece_at(move.from_square)
-    piece_type = piece.piece_type if piece else chess.PAWN
-    piece_symbol = piece.symbol().upper() if piece else "P"
-    piece_val = PIECE_VALUES.get(piece_type, 1)
-
-    is_capture = board.is_capture(move)
-    is_castling = board.is_castling(move)
-    is_en_passant = board.is_en_passant(move)
-    is_promotion = move.promotion is not None
-
-    captured_piece = None
-    captured_val = 0
-    if is_capture:
-        if is_en_passant:
-            captured_val = PIECE_VALUES[chess.PAWN]
-            captured_piece = "Peão"
-        else:
-            cap = board.piece_at(move.to_square)
-            if cap:
-                captured_val = PIECE_VALUES.get(cap.piece_type, 1)
-                captured_piece = translate_piece(cap.symbol().upper())
-
-    # Was the moved piece threatened before the move?
-    was_attacked = board.is_attacked_by(enemy_color, move.from_square)
-    was_defended = board.is_attacked_by(mover_color, move.from_square)
-    was_hanging = piece_val >= 3 and was_attacked and not was_defended
-
-    # Track enemy pieces already pinned before the move
-    pins_before = {
-        sq for sq in chess.SQUARES
-        if (p := board.piece_at(sq)) is not None
-        and p.color == enemy_color
-        and board.is_pinned(enemy_color, sq)
-    }
-
-    sim = board.copy(stack=False)
-    sim.push(move)
-
-    is_check = sim.is_check()
-    is_checkmate = sim.is_checkmate()
-    is_stalemate = sim.is_stalemate()
-    dest_attacked = sim.is_attacked_by(enemy_color, move.to_square)
-
-    motifs: List[str] = []
-
-    if is_checkmate:
-        motifs.append("Xeque-mate")
-    elif score_obj is not None:
-        rel_score = score_obj.pov(mover_color)
-        if rel_score.is_mate() and (rel_score.mate() or 0) > 0:
-            motifs.append(f"Mate em {rel_score.mate()}")
-
-    if is_check and not is_checkmate:
-        motifs.append("Xeque")
-
-    if is_promotion:
-        promo_name = translate_piece(chess.piece_symbol(move.promotion).upper())
-        motifs.append(f"Promoção ({promo_name})")
-
-    if is_castling:
-        motifs.append("Roque (segurança do rei)")
-
-    # Material gain check
-    if is_capture and (captured_val > piece_val or not dest_attacked):
-        motifs.append("Ganho de material")
-    elif is_capture:
-        motifs.append("Troca/Captura")
-
-    # Fork / double attack detection
-    if not is_checkmate:
-        attacked_targets = 0
-        for sq in sim.attacks(move.to_square):
-            target = sim.piece_at(sq)
-            if target is None or target.color != enemy_color:
-                continue
-            t_val = PIECE_VALUES.get(target.piece_type, 1)
-            target_defended = sim.is_attacked_by(enemy_color, sq)
-            if target.piece_type == chess.KING or t_val > piece_val or (t_val >= 3 and not target_defended):
-                attacked_targets += 1
-        if attacked_targets >= 2:
-            motifs.append("Garfo (ataque duplo)")
-
-    # New pin detection
-    new_pins = [
-        sq for sq in chess.SQUARES
-        if (p := sim.piece_at(sq)) is not None
-        and p.color == enemy_color
-        and sq not in pins_before
-        and sim.is_pinned(enemy_color, sq)
-    ]
-    if new_pins:
-        motifs.append("Cravada")
-
-    # Saved hanging piece
-    if was_hanging and not dest_attacked:
-        motifs.append("Salva peça ameaçada")
-
-    # Strategic motifs (only add if we don't already have too many tactical tags)
-    if len(motifs) < 3 and not is_castling:
-        from_rank = chess.square_rank(move.from_square)
-        back_rank = 0 if mover_color == chess.WHITE else 7
-        if board.fullmove_number <= 12 and piece_type in (chess.KNIGHT, chess.BISHOP) and from_rank == back_rank:
-            motifs.append("Desenvolvimento")
-        if move.to_square in CENTER_SQUARES and piece_type in (chess.PAWN, chess.KNIGHT, chess.BISHOP):
-            motifs.append("Controle do centro")
-
-    metadata = {
-        "piece_symbol": piece_symbol,
-        "piece_name": translate_piece(piece_symbol),
-        "captured_piece": captured_piece,
-        "is_capture": is_capture,
-        "is_castling": is_castling,
-        "is_promotion": is_promotion,
-        "is_check": is_check,
-        "is_checkmate": is_checkmate,
-        "is_stalemate": is_stalemate,
-    }
-    return motifs[:4], metadata
-
-
-# ---------------------------------------------------------------------------
-# Opponent threat detection (null-move analysis)
-# ---------------------------------------------------------------------------
 def _compute_opponent_threat_sync(
     eng: chess.engine.SimpleEngine,
     board: chess.Board,
     base_cp_rel: Optional[int],
     threat_time: float,
 ) -> Optional[Dict[str, str]]:
-    """
-    Check what the opponent would play if the side-to-move passed.
-    Returns a threat dict only when the threat is tactically meaningful.
-    """
+    """Check what the opponent would play if the side-to-move passed (null-move threat check)."""
     if board.is_check() or board.is_game_over():
         return None
     null_board = board.copy(stack=False)
@@ -519,7 +371,6 @@ def _compute_opponent_threat_sync(
         else:
             opp_cp = opp_score.score()
             if opp_cp is not None and base_cp_rel is not None:
-                # base_cp_rel is from our POV; -opp_cp is our POV if we pass
                 swing_cp = base_cp_rel - (-opp_cp)
 
     is_big_capture = False
@@ -528,7 +379,6 @@ def _compute_opponent_threat_sync(
         if cap and PIECE_VALUES.get(cap.piece_type, 1) >= 3:
             is_big_capture = True
 
-    # Only report genuine threats (mate, significant eval drop >= 1.2 pawns, or piece capture)
     if not (threat_is_mate or swing_cp >= 120 or is_big_capture):
         return None
 
@@ -556,14 +406,9 @@ def _compute_opponent_threat_sync(
 
 
 # ---------------------------------------------------------------------------
-# Local formatting & Coach explanation (pure Python fallback)
+# Move Display & Coach Explanation (AI + deterministic GM local fallback)
 # ---------------------------------------------------------------------------
-def format_move_locally(
-    pt_san: str,
-    from_sq: str,
-    to_sq: str,
-    meta: Dict[str, Any],
-) -> str:
+def format_move_locally(pt_san: str, from_sq: str, to_sq: str, meta: Dict[str, Any]) -> str:
     """Format the primary move line in PT-BR."""
     if meta.get("is_castling"):
         side = "roque pequeno" if to_sq in ("g1", "g8") else "roque grande"
@@ -591,39 +436,37 @@ def build_local_coach_explanation(
     pv_pt: List[str],
     threat: Optional[Dict[str, str]],
     eval_str: str,
+    opening: Optional[Dict[str, str]],
+    tb_summary: str,
 ) -> str:
-    """Generate a concise local tactical/strategic explanation in PT-BR without requiring AI."""
+    """Generate a concise GM-level local explanation in PT-BR without requiring AI."""
     parts: List[str] = []
-    if motifs:
+    if tb_summary:
+        parts.append(f"Tablebase Syzygy (final perfeito): {tb_summary}.")
+    elif motifs:
         parts.append(f"Ideia principal: {', '.join(motifs)}.")
+    elif opening:
+        parts.append(f"{opening['name']}: {opening['plan']}")
     else:
-        parts.append(f"{pt_san} mantém a posição sólida (avaliação {eval_str}).")
+        parts.append(f"{pt_san} é o lance mais preciso (avaliação {eval_str}).")
 
     if len(pv_pt) >= 2:
-        parts.append(f"Continuação esperada: {' → '.join(pv_pt[:4])}.")
+        parts.append(f"Linha esperada: {' → '.join(pv_pt[:5])}.")
 
     if threat:
-        parts.append(f"Atenção: defende ou contra-ataca a ameaça {threat['pt_san']}.")
+        parts.append(f"Neutraliza/responde à ameaça {threat['pt_san']}.")
 
     return " ".join(parts)
 
 
-# ---------------------------------------------------------------------------
-# AI API client for OpenAI-compatible endpoints (Coach explanation)
-# ---------------------------------------------------------------------------
 async def call_ai_coach(prompt: str) -> Optional[str]:
-    """
-    Call the OpenAI-compatible API to produce a concise Grandmaster/Coach explanation.
-    Returns the explanation text on success, None on failure.
-    """
+    """Call OpenAI-compatible API to produce a concise GM Coach explanation."""
     if not AI_API_KEY or AI_API_KEY == "sua_chave_api_aqui":
         return None
-
     try:
         from openai import OpenAI
     except ImportError:
         return None
-
     try:
         client = OpenAI(base_url=AI_BASE_URL, api_key=AI_API_KEY, timeout=8.0)
     except Exception:
@@ -635,16 +478,15 @@ async def call_ai_coach(prompt: str) -> Optional[str]:
             {
                 "role": "system",
                 "content": (
-                    "Você é um treinador de xadrez (GM/MI) que explica lances em português (PT-BR) "
-                    "de forma objetiva, didática e técnica em no máximo 2 frases curtas."
+                    "Você é um Grande Mestre (GM) treinador de xadrez. Explique em português (PT-BR) "
+                    "o plano tático e estratégico do lance em no máximo 2 frases curtas, diretas e técnicas."
                 ),
             },
             {"role": "user", "content": prompt},
         ],
         "temperature": 0.2,
-        "max_tokens": 130,
+        "max_tokens": 140,
     }
-
     try:
         response = await asyncio.to_thread(client.chat.completions.create, **payload)
         content = (response.choices[0].message.content or "").strip()
@@ -658,23 +500,28 @@ def build_ai_coach_prompt(
     from_sq: str,
     to_sq: str,
     eval_str: str,
+    phase: str,
+    opening: Optional[Dict[str, str]],
     motifs: List[str],
     pv_pt: List[str],
     candidates_summary: str,
     threat: Optional[Dict[str, str]],
+    tb_summary: str,
 ) -> str:
-    """Build a structured coaching prompt grounded in Stockfish MultiPV + motifs."""
-    threat_line = threat["pt_san"] if threat else "nenhuma ameaça imediata crítica"
+    threat_line = threat["pt_san"] if threat else "nenhuma ameaça crítica imediata"
     motifs_line = ", ".join(motifs) if motifs else "melhora posicional"
     pv_line = " -> ".join(pv_pt) if pv_pt else pt_san
+    opening_line = f"{opening['eco']} {opening['name']}" if opening else "fora do livro inicial"
+    tb_line = f"\n- Tablebase Syzygy 7 peças: {tb_summary}" if tb_summary else ""
     return (
-        f"Explique em PT-BR (máximo 2 frases diretas, sem título nem bullet points) "
-        f"por que {pt_san} ({from_sq}->{to_sq}) é o melhor lance nesta posição.\n"
-        f"- Avaliação: {eval_str}\n"
+        f"Explique em PT-BR (máximo 2 frases objetivas, sem título nem tópicos) "
+        f"por que {pt_san} ({from_sq}->{to_sq}) é o lance de nível GM nesta posição.\n"
+        f"- Fase: {phase} | Abertura: {opening_line}\n"
+        f"- Avaliação: {eval_str}{tb_line}\n"
         f"- Motivos detectados: {motifs_line}\n"
         f"- Linha principal esperada: {pv_line}\n"
-        f"- Candidatos (MultiPV): {candidates_summary}\n"
-        f"- Ameaça do adversário se não reagir: {threat_line}\n"
+        f"- Candidatos: {candidates_summary}\n"
+        f"- Ameaça adversária: {threat_line}\n"
         f"Use notação em português (R=Rei, D=Dama, T=Torre, B=Bispo, C=Cavalo)."
     )
 
@@ -693,7 +540,6 @@ def _extract_token(request: Request) -> str:
 
 
 def _is_loopback_direct(request: Request) -> bool:
-    """True only when request comes directly from localhost without reverse-proxy forwarding."""
     if request.headers.get("x-forwarded-for") or request.headers.get("cf-connecting-ip"):
         return False
     client_host = request.client.host if request.client else ""
@@ -714,7 +560,7 @@ def _check_auth(request: Request, allow_direct_loopback: bool = False) -> bool:
 # ---------------------------------------------------------------------------
 # FastAPI app & Middleware
 # ---------------------------------------------------------------------------
-app = FastAPI(title="Chess Pro Assistant", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="Chess Pro Assistant", version="2.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -738,13 +584,15 @@ async def add_private_network_access_header(request: Request, call_next):
 # ---------------------------------------------------------------------------
 @app.get("/health")
 async def health():
-    """Return server health status and whether remote access auth is enabled."""
     return JSONResponse(
         content={
             "status": "ok",
-            "version": "2.0.0",
+            "version": "2.1.0",
             "engine": "stockfish",
             "engine_ready": engine is not None,
+            "threads": effective_threads(),
+            "hash_mb": STOCKFISH_HASH,
+            "syzygy_enabled": USE_SYZYGY_TB,
             "auth_required": bool(API_ACCESS_TOKEN),
         }
     )
@@ -752,7 +600,6 @@ async def health():
 
 @app.get("/")
 async def config_page():
-    """Serve the configuration page (config.html at project root)."""
     if CONFIG_HTML_PATH.is_file():
         return FileResponse(CONFIG_HTML_PATH, media_type="text/html")
     return JSONResponse(content={"status": "ok", "engine": "stockfish", "engine_ready": engine is not None})
@@ -765,6 +612,9 @@ def _write_env_file() -> None:
         f"STOCKFISH_PATH={STOCKFISH_PATH}",
         f"STOCKFISH_TIME_LIMIT={STOCKFISH_TIME_LIMIT}",
         f"STOCKFISH_SKILL_LEVEL={STOCKFISH_SKILL_LEVEL}",
+        f"STOCKFISH_THREADS={STOCKFISH_THREADS}",
+        f"STOCKFISH_HASH={STOCKFISH_HASH}",
+        f"USE_SYZYGY_TB={'true' if USE_SYZYGY_TB else 'false'}",
         f"AI_BASE_URL={AI_BASE_URL}",
         f"AI_API_KEY={AI_API_KEY}",
         f"AI_MODEL={AI_MODEL}",
@@ -778,7 +628,6 @@ def _write_env_file() -> None:
 
 @app.get("/config")
 async def get_config(request: Request):
-    """Return the current configuration (secrets masked) for the config page."""
     if not _check_auth(request, allow_direct_loopback=True):
         return JSONResponse(status_code=401, content={"status": "error", "message": "Token de acesso inválido."})
 
@@ -789,6 +638,11 @@ async def get_config(request: Request):
             "stockfish_path": STOCKFISH_PATH,
             "stockfish_time_limit": STOCKFISH_TIME_LIMIT,
             "stockfish_skill_level": STOCKFISH_SKILL_LEVEL,
+            "stockfish_threads": STOCKFISH_THREADS,
+            "effective_threads": effective_threads(),
+            "cpu_count": os.cpu_count() or 4,
+            "stockfish_hash": STOCKFISH_HASH,
+            "use_syzygy_tb": USE_SYZYGY_TB,
             "ai_base_url": AI_BASE_URL,
             "ai_api_key_masked": masked_ai,
             "ai_model": AI_MODEL,
@@ -801,11 +655,11 @@ async def get_config(request: Request):
 
 @app.post("/config")
 async def save_config(body: ConfigSaveRequest, request: Request):
-    """Save configuration into backend/.env and apply it immediately (no restart needed)."""
     if not _check_auth(request, allow_direct_loopback=True):
         return JSONResponse(status_code=401, content={"status": "error", "message": "Token de acesso inválido."})
 
     global STOCKFISH_PATH, STOCKFISH_TIME_LIMIT, STOCKFISH_SKILL_LEVEL
+    global STOCKFISH_THREADS, STOCKFISH_HASH, USE_SYZYGY_TB
     global AI_BASE_URL, AI_API_KEY, AI_MODEL, API_ACCESS_TOKEN
 
     STOCKFISH_PATH = find_stockfish((body.stockfish_path or "").strip())
@@ -814,6 +668,16 @@ async def save_config(body: ConfigSaveRequest, request: Request):
         STOCKFISH_SKILL_LEVEL = max(0, min(20, int(body.stockfish_skill_level)))
     except (TypeError, ValueError):
         STOCKFISH_SKILL_LEVEL = 20
+    try:
+        STOCKFISH_THREADS = max(0, min(32, int(body.stockfish_threads)))
+    except (TypeError, ValueError):
+        STOCKFISH_THREADS = 0
+    try:
+        STOCKFISH_HASH = max(16, min(2048, int(body.stockfish_hash)))
+    except (TypeError, ValueError):
+        STOCKFISH_HASH = 256
+    USE_SYZYGY_TB = bool(body.use_syzygy_tb)
+
     AI_BASE_URL = normalize_ai_base_url(body.ai_base_url)
     if body.ai_api_key != KEEP_SENTINEL:
         AI_API_KEY = (body.ai_api_key or "").strip()
@@ -833,6 +697,9 @@ async def save_config(body: ConfigSaveRequest, request: Request):
             "status": "ok",
             "engine_ready": engine is not None,
             "stockfish_path": STOCKFISH_PATH,
+            "effective_threads": effective_threads(),
+            "stockfish_hash": STOCKFISH_HASH,
+            "use_syzygy_tb": USE_SYZYGY_TB,
             "auth_required": bool(API_ACCESS_TOKEN),
             "ai_api_key_masked": masked_ai,
             "api_access_token_masked": masked_token,
@@ -857,6 +724,11 @@ def _error_wire(eval_str: str, display: str) -> Dict[str, Any]:
         "wdl": None,
         "candidates": [],
         "threat": None,
+        "opening": None,
+        "phase": "",
+        "only_move": False,
+        "tablebase": False,
+        "tb_summary": "",
         "turn": "w",
     }
 
@@ -867,8 +739,8 @@ def _analyse_position_sync(
     time_limit: float,
     multipv: int,
     include_threat: bool,
-) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, str]]]:
-    """Run Stockfish MultiPV analysis + optional opponent threat check synchronously."""
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, str]], bool]:
+    """Run Stockfish MultiPV analysis + GM motifs + optional threat detection synchronously."""
     legal_count = board.legal_moves.count()
     effective_pv = max(1, min(multipv, legal_count))
     limit = chess.engine.Limit(time=time_limit)
@@ -877,8 +749,27 @@ def _analyse_position_sync(
     if isinstance(raw_infos, dict):
         raw_infos = [raw_infos]
 
+    # Pre-extract relative centipawns so #1 knows gap to #2 (for "Lance único" detection)
+    rel_cps: List[Optional[int]] = []
+    for info in raw_infos:
+        sc = info.get("score")
+        cp_r: Optional[int] = None
+        if sc is not None:
+            rel_s = sc.pov(board.turn)
+            if rel_s.is_mate():
+                mv_m = rel_s.mate() or 0
+                cp_r = (10000 - mv_m) if mv_m > 0 else (-10000 - mv_m)
+            else:
+                cp_r = rel_s.score()
+        rel_cps.append(cp_r)
+
+    second_best_gap: Optional[int] = None
+    if len(rel_cps) >= 2 and rel_cps[0] is not None and rel_cps[1] is not None:
+        second_best_gap = rel_cps[0] - rel_cps[1]
+
     candidates: List[Dict[str, Any]] = []
-    best_cp_rel: Optional[int] = None
+    best_cp_rel: Optional[int] = rel_cps[0] if rel_cps else None
+    is_only_move = second_best_gap is not None and second_best_gap >= 150
 
     for idx, info in enumerate(raw_infos):
         pv_moves = info.get("pv") or []
@@ -890,24 +781,15 @@ def _analyse_position_sync(
 
         score_obj = info.get("score")
         eval_str, eval_cp_white, white_bar_pct = score_to_eval_data(score_obj)
-        cp_rel: Optional[int] = None
-        if score_obj is not None:
-            rel_s = score_obj.pov(board.turn)
-            if rel_s.is_mate():
-                m_val = rel_s.mate() or 0
-                cp_rel = (10000 - m_val) if m_val > 0 else (-10000 - m_val)
-            else:
-                cp_rel = rel_s.score()
-
-        if idx == 0:
-            best_cp_rel = cp_rel
-
+        cp_rel = rel_cps[idx]
         eval_diff = "" if idx == 0 else format_eval_diff(best_cp_rel, cp_rel)
         wdl = wdl_to_dict(info.get("wdl"), board.turn)
         san_en = board.san(mv)
         pt_san = san_to_pt_br(san_en)
-        pv_pt = format_pv_pt(board, pv_moves, max_plies=5)
-        motifs, meta = detect_move_motifs(board, mv, score_obj)
+        pv_pt = format_pv_pt(board, pv_moves, max_plies=6)
+        motifs, meta = detect_gm_motifs(
+            board, mv, score_obj, second_best_gap_cp=(second_best_gap if idx == 0 else None)
+        )
 
         from_sq = chess.square_name(mv.from_square)
         to_sq = chess.square_name(mv.to_square)
@@ -935,17 +817,75 @@ def _analyse_position_sync(
 
     threat = None
     if include_threat and candidates:
-        threat_time = max(0.08, min(0.25, time_limit * 0.25))
+        threat_time = max(0.08, min(0.22, time_limit * 0.2))
         threat = _compute_opponent_threat_sync(eng, board, best_cp_rel, threat_time)
 
-    return candidates, threat
+    return candidates, threat, is_only_move
+
+
+def _build_tablebase_candidates(board: chess.Board, tb_data: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], str, float]:
+    """Convert Syzygy 7-piece tablebase response into our unified candidate format."""
+    candidates: List[Dict[str, Any]] = []
+    tb_cat = tb_data.get("category", "")
+    is_white = board.turn == chess.WHITE
+
+    if tb_cat in ("win", "cursed-win"):
+        bar_pct = 96.0 if is_white else 4.0
+        wdl = {"win": 100.0, "draw": 0.0, "loss": 0.0}
+    elif tb_cat in ("loss", "blessed-loss"):
+        bar_pct = 4.0 if is_white else 96.0
+        wdl = {"win": 0.0, "draw": 0.0, "loss": 100.0}
+    else:
+        bar_pct = 50.0
+        wdl = {"win": 0.0, "draw": 100.0, "loss": 0.0}
+
+    for item in tb_data.get("moves", [])[:3]:
+        mv = chess.Move.from_uci(item["uci"])
+        motifs, meta = detect_gm_motifs(board, mv, None)
+        motifs = ["Tablebase 7p"] + [m for m in motifs if m != "Tablebase 7p"]
+        dtm = item.get("dtm")
+        # Note: in Lichess API, move category is from the OPPONENT's perspective after the move
+        m_cat = item.get("category", "")
+        if dtm is not None:
+            mate_moves = max(1, (abs(dtm) + 1) // 2)
+            # If opponent is in loss after our move, we have mate!
+            if m_cat == "loss":
+                eval_label = f"M{mate_moves}" if is_white else f"-M{mate_moves}"
+            elif m_cat == "win":
+                eval_label = f"-M{mate_moves}" if is_white else f"M{mate_moves}"
+            else:
+                eval_label = "TB 0.0"
+        else:
+            eval_label = {"loss": "TB +V", "draw": "TB 0.0", "win": "TB -D"}.get(m_cat, "TB")
+
+        candidates.append(
+            {
+                "rank": item["rank"],
+                "uci": item["uci"],
+                "from": item["from"],
+                "to": item["to"],
+                "san": item["san"],
+                "pt_san": item["pt_san"],
+                "eval": eval_label,
+                "eval_cp": None,
+                "eval_bar": bar_pct,
+                "eval_diff": "" if item["rank"] == 1 else eval_label,
+                "depth": None,
+                "wdl": wdl if item["rank"] == 1 else None,
+                "pv_pt": [item["pt_san"]],
+                "motifs": motifs[:4],
+                "display": format_move_locally(item["pt_san"], item["from"], item["to"], meta),
+            }
+        )
+
+    return candidates, tb_data.get("summary", "Tablebase Syzygy"), bar_pct
 
 
 @app.post("/best-move")
 async def best_move(body: BestMoveRequest, request: Request):
     """
-    Accept JSON: {"fen": "...", "site": "...", "multipv": 3, "include_threat": true}.
-    Validate FEN, run Stockfish MultiPV + WDL + motifs + threat detection, and format coach output.
+    Validate FEN, check 7-piece Syzygy TB (when <=7 pieces), or run multi-core Stockfish
+    (MultiPV or Super-GM deep_mode), plus opening recognition, GM motifs, threat check & Coach.
     """
     if not _check_auth(request, allow_direct_loopback=False):
         return JSONResponse(
@@ -955,9 +895,10 @@ async def best_move(body: BestMoveRequest, request: Request):
 
     fen = body.fen.strip()
     site = (body.site or "study").lower()
-    multipv = max(1, min(5, body.multipv))
+    deep_mode = bool(body.deep_mode)
+    multipv = 1 if deep_mode else max(1, min(5, body.multipv))
 
-    cache_key = f"{fen}:{site}:{multipv}:{body.include_threat}"
+    cache_key = f"{fen}:{site}:{multipv}:{body.include_threat}:{deep_mode}"
     cached = _move_cache.get(cache_key)
     if cached:
         return JSONResponse(content=cached)
@@ -968,7 +909,6 @@ async def best_move(body: BestMoveRequest, request: Request):
 
     # Prevent Stockfish 17.1 segfaults (exit code 3221225477) on illegal/transitional DOM boards
     if not board.is_valid():
-        # If the only issue is inverted turn while the opponent's king is in check, auto-fix the turn
         if board.status() == chess.STATUS_OPPOSITE_CHECK:
             board.turn = not board.turn
         if not board.is_valid():
@@ -976,7 +916,7 @@ async def best_move(body: BestMoveRequest, request: Request):
                 content=_error_wire("N/A", "**Aguardando tabuleiro** (posição em transição)")
             )
 
-    normalized_cache_key = f"{board.fen()}:{site}:{multipv}:{body.include_threat}"
+    normalized_cache_key = f"{board.fen()}:{site}:{multipv}:{body.include_threat}:{deep_mode}"
     cached_norm = _move_cache.get(normalized_cache_key)
     if cached_norm:
         return JSONResponse(content=cached_norm)
@@ -984,35 +924,53 @@ async def best_move(body: BestMoveRequest, request: Request):
     if board.is_game_over():
         return JSONResponse(content=_error_wire("Fim", "**Fim de jogo** (partida já encerrada)"))
 
-    try:
-        async with _engine_lock:
-            if engine is None:
-                await asyncio.to_thread(start_engine)
-            if engine is None:
-                return JSONResponse(content=_error_wire("N/A", "**Erro** (Stockfish não disponível)"))
+    opening = detect_opening(board)
+    phase = detect_game_phase(board)
+    used_tb = False
+    tb_summary = ""
+    is_only_move = False
+    threat: Optional[Dict[str, str]] = None
+    candidates: List[Dict[str, Any]] = []
 
-            try:
-                candidates, threat = await asyncio.to_thread(
-                    _analyse_position_sync,
-                    engine,
-                    board,
-                    STOCKFISH_TIME_LIMIT,
-                    multipv,
-                    body.include_threat,
-                )
-            except (chess.engine.EngineTerminatedError, chess.engine.EngineError, BrokenPipeError, OSError) as eng_exc:
-                print(f"[WARNING] Stockfish crashed ({eng_exc}); restarting engine and retrying once...")
-                await asyncio.to_thread(start_engine)
+    try:
+        # 1) Exact 7-piece Syzygy Endgame Tablebase (mathematically unbeatable endgames!)
+        if USE_SYZYGY_TB and len(board.piece_map()) <= 7 and board.castling_rights == 0:
+            tb_data = await asyncio.to_thread(query_syzygy_tablebase, board, 1.5)
+            if tb_data:
+                candidates, tb_summary, _ = _build_tablebase_candidates(board, tb_data)
+                used_tb = bool(candidates)
+
+        # 2) Multi-core Stockfish 17.1 NNUE search
+        if not candidates:
+            search_time = max(STOCKFISH_TIME_LIMIT, 2.5) if deep_mode else STOCKFISH_TIME_LIMIT
+            async with _engine_lock:
                 if engine is None:
-                    return JSONResponse(content=_error_wire("N/A", "**Erro** (Stockfish não pôde ser reiniciado)"))
-                candidates, threat = await asyncio.to_thread(
-                    _analyse_position_sync,
-                    engine,
-                    board,
-                    STOCKFISH_TIME_LIMIT,
-                    multipv,
-                    body.include_threat,
-                )
+                    await asyncio.to_thread(start_engine)
+                if engine is None:
+                    return JSONResponse(content=_error_wire("N/A", "**Erro** (Stockfish não disponível)"))
+
+                try:
+                    candidates, threat, is_only_move = await asyncio.to_thread(
+                        _analyse_position_sync,
+                        engine,
+                        board,
+                        search_time,
+                        multipv,
+                        body.include_threat,
+                    )
+                except (chess.engine.EngineTerminatedError, chess.engine.EngineError, BrokenPipeError, OSError) as eng_exc:
+                    print(f"[WARNING] Stockfish crashed ({eng_exc}); restarting engine and retrying once...")
+                    await asyncio.to_thread(start_engine)
+                    if engine is None:
+                        return JSONResponse(content=_error_wire("N/A", "**Erro** (Stockfish não pôde ser reiniciado)"))
+                    candidates, threat, is_only_move = await asyncio.to_thread(
+                        _analyse_position_sync,
+                        engine,
+                        board,
+                        search_time,
+                        multipv,
+                        body.include_threat,
+                    )
 
         if not candidates:
             return JSONResponse(content=_error_wire("N/A", "**Sem lances legais**"))
@@ -1022,16 +980,18 @@ async def best_move(body: BestMoveRequest, request: Request):
             f"#{c['rank']} {c['pt_san']} ({c['eval']})" for c in candidates
         )
 
-        # Coach explanation via AI (if key configured) with deterministic PT-BR fallback
         coach_prompt = build_ai_coach_prompt(
             pt_san=top["pt_san"],
             from_sq=top["from"],
             to_sq=top["to"],
             eval_str=top["eval"],
+            phase=phase,
+            opening=opening,
             motifs=top["motifs"],
             pv_pt=top["pv_pt"],
             candidates_summary=candidates_summary,
             threat=threat,
+            tb_summary=tb_summary,
         )
         coach_text = await call_ai_coach(coach_prompt)
         if not coach_text:
@@ -1041,6 +1001,8 @@ async def best_move(body: BestMoveRequest, request: Request):
                 pv_pt=top["pv_pt"],
                 threat=threat,
                 eval_str=top["eval"],
+                opening=opening,
+                tb_summary=tb_summary,
             )
 
         wire: Dict[str, Any] = {
@@ -1060,6 +1022,12 @@ async def best_move(body: BestMoveRequest, request: Request):
             "wdl": top["wdl"],
             "candidates": candidates,
             "threat": threat,
+            "opening": opening,
+            "phase": phase,
+            "only_move": is_only_move,
+            "tablebase": used_tb,
+            "tb_summary": tb_summary,
+            "deep_mode": deep_mode,
             "turn": "w" if board.turn == chess.WHITE else "b",
         }
 
