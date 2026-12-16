@@ -7,6 +7,7 @@ Chess Pro Assistant v3.0 - FastAPI Backend Server (Super-GM Pro Edition)
 - Blunder/Mistake detector (?? / ?), GM tactical & positional motifs, WDL, threat detection, and remote auth
 """
 import os
+import io
 import hmac
 import math
 import time
@@ -24,6 +25,7 @@ from pydantic import BaseModel, Field
 
 import chess
 import chess.engine
+import chess.pgn
 
 from chess_intelligence import (
     PIECE_VALUES,
@@ -625,7 +627,7 @@ async def health():
     return JSONResponse(
         content={
             "status": "ok",
-            "version": "3.0.0",
+            "version": "3.1.0",
             "engine": "stockfish",
             "engine_ready": engine is not None,
             "threads": effective_threads(),
@@ -1250,6 +1252,260 @@ async def best_move(body: BestMoveRequest, request: Request):
     except Exception as exc:
         print(f"[ERROR] Stockfish analysis failed: {exc}")
         return JSONResponse(content=_error_wire("Error", f"**Erro** (análise falhou: {exc})"))
+
+
+class ParsePgnRequest(BaseModel):
+    pgn: str = Field(..., description="PGN text or move list")
+
+
+class ReviewGameRequest(BaseModel):
+    pgn: str = Field(..., description="PGN text or move list to review move-by-move")
+    time_per_move: float = Field(0.12, ge=0.05, le=0.5, description="Seconds per ply for fast game review")
+
+
+def _parse_pgn_game(pgn_text: str) -> Tuple[Optional[chess.pgn.Game], Optional[str]]:
+    text = (pgn_text or "").strip()
+    if not text:
+        return None, "PGN vazio."
+    try:
+        game = chess.pgn.read_game(io.StringIO(text))
+    except Exception as exc:
+        return None, f"Falha ao ler PGN: {exc}"
+    if game is None:
+        return None, "Não foi possível interpretar o PGN."
+    return game, None
+
+
+def _win_pct_from_cp(cp_white: Optional[int], color: chess.Color) -> float:
+    if cp_white is None:
+        return 50.0
+    cp = cp_white if color == chess.WHITE else -cp_white
+    clamped = max(-2000, min(2000, cp))
+    return 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * clamped)) - 1.0)
+
+
+def _classify_move(played_uci: str, best_uci: str, win_loss: float) -> Tuple[str, str, float]:
+    acc = max(0.0, min(100.0, 103.1668 * math.exp(-0.04354 * max(0.0, win_loss)) - 3.1669))
+    if played_uci == best_uci or win_loss <= 1.5:
+        return "best", "★", round(max(acc, 97.0), 1)
+    if win_loss <= 4.5:
+        return "good", "✓", round(acc, 1)
+    if win_loss <= 10.0:
+        return "inaccuracy", "?!", round(acc, 1)
+    if win_loss <= 20.0:
+        return "mistake", "?", round(acc, 1)
+    return "blunder", "??", round(acc, 1)
+
+
+@app.post("/parse-pgn")
+async def parse_pgn_endpoint(body: ParsePgnRequest, request: Request):
+    """Parse a PGN string into navigable plies (PT-BR SAN, UCI, FEN per ply, headers)."""
+    if not _check_auth(request, allow_direct_loopback=True):
+        return JSONResponse(status_code=401, content={"status": "error", "message": "Token inválido."})
+
+    game, err = _parse_pgn_game(body.pgn)
+    if err or game is None:
+        return JSONResponse(status_code=400, content={"status": "error", "message": err or "PGN inválido."})
+
+    board = game.board()
+    initial_fen = board.fen()
+    moves_out: List[Dict[str, Any]] = []
+
+    for ply_idx, mv in enumerate(game.mainline_moves(), start=1):
+        if mv not in board.legal_moves:
+            break
+        mover_color = "w" if board.turn == chess.WHITE else "b"
+        move_num = board.fullmove_number
+        san_en = board.san(mv)
+        pt_san = san_to_pt_br(san_en)
+        board.push(mv)
+        moves_out.append(
+            {
+                "ply": ply_idx,
+                "move_number": move_num,
+                "color": mover_color,
+                "san": san_en,
+                "pt_san": pt_san,
+                "uci": mv.uci(),
+                "from": chess.square_name(mv.from_square),
+                "to": chess.square_name(mv.to_square),
+                "fen": board.fen(),
+            }
+        )
+        if ply_idx >= 240:
+            break
+
+    return JSONResponse(
+        content={
+            "status": "ok",
+            "headers": {
+                "white": game.headers.get("White", "Brancas"),
+                "black": game.headers.get("Black", "Pretas"),
+                "event": game.headers.get("Event", "Estudo Local"),
+                "result": game.headers.get("Result", "*"),
+                "date": game.headers.get("Date", ""),
+            },
+            "initial_fen": initial_fen,
+            "moves": moves_out,
+        }
+    )
+
+
+def _review_game_sync(
+    eng: chess.engine.SimpleEngine,
+    game: chess.pgn.Game,
+    time_per_move: float,
+) -> Dict[str, Any]:
+    board = game.board()
+    limit = chess.engine.Limit(time=time_per_move)
+
+    # Evaluate initial position
+    init_info = eng.analyse(board, limit)
+    prev_eval_str, prev_cp, prev_bar = score_to_eval_data(init_info.get("score"))
+    prev_pv = init_info.get("pv") or []
+    prev_best_uci = prev_pv[0].uci() if prev_pv else ""
+    prev_best_pt = san_to_pt_br(board.san(prev_pv[0])) if (prev_pv and prev_pv[0] in board.legal_moves) else ""
+
+    plies_out: List[Dict[str, Any]] = [
+        {
+            "ply": 0,
+            "move_number": 0,
+            "color": "w",
+            "pt_san": "Início",
+            "uci": "",
+            "from": "",
+            "to": "",
+            "fen": board.fen(),
+            "eval": prev_eval_str,
+            "eval_cp": prev_cp,
+            "eval_bar": prev_bar,
+            "best_uci": prev_best_uci,
+            "best_pt_san": prev_best_pt,
+            "classification": "book",
+            "symbol": "",
+            "accuracy": None,
+        }
+    ]
+
+    acc_by_color: Dict[str, List[float]] = {"w": [], "b": []}
+    counts = {
+        "w": {"best": 0, "good": 0, "inaccuracy": 0, "mistake": 0, "blunder": 0},
+        "b": {"best": 0, "good": 0, "inaccuracy": 0, "mistake": 0, "blunder": 0},
+    }
+
+    for ply_idx, mv in enumerate(game.mainline_moves(), start=1):
+        if ply_idx > 140 or mv not in board.legal_moves:
+            break
+
+        mover = board.turn
+        mover_key = "w" if mover == chess.WHITE else "b"
+        move_num = board.fullmove_number
+        san_en = board.san(mv)
+        pt_san = san_to_pt_br(san_en)
+        played_uci = mv.uci()
+
+        win_before = _win_pct_from_cp(prev_cp, mover)
+        expected_best_uci = prev_best_uci
+        expected_best_pt = prev_best_pt
+
+        board.push(mv)
+
+        if board.is_game_over():
+            if board.is_checkmate():
+                curr_cp = 9999 if mover == chess.WHITE else -9999
+                curr_eval_str = "M0" if mover == chess.WHITE else "-M0"
+                curr_bar = 99.0 if mover == chess.WHITE else 1.0
+            else:
+                curr_cp = 0
+                curr_eval_str = "0.0"
+                curr_bar = 50.0
+            next_best_uci = ""
+            next_best_pt = ""
+        else:
+            info = eng.analyse(board, limit)
+            curr_eval_str, curr_cp, curr_bar = score_to_eval_data(info.get("score"))
+            pv = info.get("pv") or []
+            next_best_uci = pv[0].uci() if pv else ""
+            next_best_pt = san_to_pt_br(board.san(pv[0])) if (pv and pv[0] in board.legal_moves) else ""
+
+        win_after = _win_pct_from_cp(curr_cp, mover)
+        win_loss = max(0.0, win_before - win_after)
+        cls, sym, acc = _classify_move(played_uci, expected_best_uci, win_loss)
+
+        acc_by_color[mover_key].append(acc)
+        counts[mover_key][cls] += 1
+
+        plies_out.append(
+            {
+                "ply": ply_idx,
+                "move_number": move_num,
+                "color": mover_key,
+                "san": san_en,
+                "pt_san": pt_san,
+                "uci": played_uci,
+                "from": chess.square_name(mv.from_square),
+                "to": chess.square_name(mv.to_square),
+                "fen": board.fen(),
+                "eval": curr_eval_str,
+                "eval_cp": curr_cp,
+                "eval_bar": curr_bar,
+                "best_before_uci": expected_best_uci,
+                "best_before_pt": expected_best_pt,
+                "best_uci": next_best_uci,
+                "best_pt_san": next_best_pt,
+                "classification": cls,
+                "symbol": sym,
+                "accuracy": acc,
+            }
+        )
+
+        prev_cp = curr_cp
+        prev_best_uci = next_best_uci
+        prev_best_pt = next_best_pt
+
+    w_acc = round(sum(acc_by_color["w"]) / len(acc_by_color["w"]), 1) if acc_by_color["w"] else 0.0
+    b_acc = round(sum(acc_by_color["b"]) / len(acc_by_color["b"]), 1) if acc_by_color["b"] else 0.0
+
+    return {
+        "status": "ok",
+        "headers": {
+            "white": game.headers.get("White", "Brancas"),
+            "black": game.headers.get("Black", "Pretas"),
+            "event": game.headers.get("Event", "Revisão de Partida"),
+            "result": game.headers.get("Result", "*"),
+        },
+        "white_accuracy": w_acc,
+        "black_accuracy": b_acc,
+        "summary": counts,
+        "plies": plies_out,
+    }
+
+
+@app.post("/review-game")
+async def review_game_endpoint(body: ReviewGameRequest, request: Request):
+    """Run a full move-by-move Stockfish review of a PGN with accuracy % and eval graph data."""
+    if not _check_auth(request, allow_direct_loopback=True):
+        return JSONResponse(status_code=401, content={"status": "error", "message": "Token inválido."})
+
+    global _ponder_task
+    if _ponder_task and not _ponder_task.done():
+        _ponder_task.cancel()
+
+    game, err = _parse_pgn_game(body.pgn)
+    if err or game is None:
+        return JSONResponse(status_code=400, content={"status": "error", "message": err or "PGN inválido."})
+
+    async with _engine_lock:
+        if engine is None:
+            await asyncio.to_thread(start_engine)
+        if engine is None:
+            return JSONResponse(status_code=503, content={"status": "error", "message": "Stockfish não disponível."})
+        try:
+            report = await asyncio.to_thread(_review_game_sync, engine, game, body.time_per_move)
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"status": "error", "message": f"Falha na revisão: {exc}"})
+
+    return JSONResponse(content=report)
 
 
 if __name__ == "__main__":
